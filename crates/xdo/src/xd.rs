@@ -474,6 +474,7 @@ fn run(xa: XdArgs) -> anyhow::Result<u8> {
         ignore_czbtoavif: true,
         page_timeout: std::time::Duration::from_secs(120),
         drain_timeout: std::time::Duration::from_secs(120),
+        retry_failures: false,
         verbose: false,
     };
     let signals = comics::interrupt_signals()?;

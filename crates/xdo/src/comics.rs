@@ -67,6 +67,8 @@ const PLANNING_ESTIMATE: usize = 4;
 const BATCH_MAX: usize = 32;
 /// Pushes, and separately pulls, in flight at once per ssh worker (E4.3).
 const TRANSFERS_MAX: usize = 2;
+/// Failed files hashed at once for the failure record: each read is a whole archive.
+const HASHES_MAX: usize = 2;
 /// A push must leave at least this share of a worker's scratch filesystem free (E9.2).
 const SCRATCH_RESERVE_DIVISOR: u64 = 10;
 /// An ssh worker that could not be reached, or was lost, is tried again after 5 s, doubling up
@@ -102,6 +104,8 @@ pub struct Options {
     pub drain_timeout: Duration,
     /// Debug lines in the run log (E10.2).
     pub verbose: bool,
+    /// Encode archives that failed before again, in this run and from the failure record.
+    pub retry_failures: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +148,8 @@ pub struct Summary {
     pub committed: usize,
     pub skipped: HashMap<SkipReason, usize>,
     pub failed: usize,
+    /// Units not encoded because they failed before, unchanged (`xdo failures` lists them).
+    pub failed_before: usize,
     /// Units settled by an earlier invocation of this run.
     pub already_settled: usize,
     /// Ctrl-C (or SIGTERM) stopped the run before every unit settled.
@@ -657,6 +663,12 @@ fn read_manifest(dir: &Path) -> Result<Manifest, String> {
 }
 
 enum Event {
+    /// A failed file was read for the failure record.
+    Hashed {
+        path: PathBuf,
+        stamp: FileStamp,
+        result: Result<String, String>,
+    },
     Planned {
         unit: i64,
         result: Result<Planned, String>,
@@ -936,8 +948,11 @@ struct Driver<'a, W: Write> {
     /// xd prints only what commands print (E13.5): set when a failure was already shown that way.
     failure_shown: bool,
     settled: usize,
-    /// Staging removals running on threads; the run ends once they are done.
+    /// Staging removals and failure hashes running on threads; the run ends once they are done.
     cleaning: usize,
+    /// Failed files still to be hashed for the failure record, and the hashes running now.
+    to_hash: VecDeque<(PathBuf, FileStamp)>,
+    hashing: usize,
     /// Test hook: `XDO_TEST_STALL=N:SECS` blocks the loop once, for SECS, after N units settle,
     /// as a slow ledger disk does.
     stall: Option<(usize, Duration)>,
@@ -1052,6 +1067,8 @@ pub fn run(
         },
         settled: 0,
         cleaning: 0,
+        to_hash: VecDeque::new(),
+        hashing: 0,
         stall: std::env::var("XDO_TEST_STALL").ok().and_then(|v| {
             let (n, secs) = v.split_once(':')?;
             Some((n.parse().ok()?, Duration::from_secs_f64(secs.parse().ok()?)))
@@ -1062,6 +1079,7 @@ pub fn run(
         settles: Meter::new(Duration::from_secs(600)),
     };
     driver.reconcile(&discovered.candidates)?;
+    driver.known_failures(&discovered.candidates)?;
     *interrupts.lock().expect("interrupts") = Some(driver.events_tx.clone());
     let result = driver.main_loop();
     signal_handle.close();
@@ -1079,7 +1097,15 @@ pub fn run(
     });
     let mut summary = driver.summary.clone();
     summary.interrupted = interrupted;
-    if summary.failed == 0 && !interrupted {
+    // A run with failures stays active, with its errors.log, whether they happened now or in an
+    // earlier invocation; the failure record keeps them from being encoded again.
+    let any_failed = summary.failed > 0
+        || driver
+            .ledger
+            .units(&run.id)?
+            .iter()
+            .any(|u| u.state == UnitState::Failed);
+    if !any_failed && !interrupted {
         driver.ledger.set_run_state(&run.id, RunState::Completed)?;
         let _ = remove_dir(&driver.layout.run_dir);
     }
@@ -1215,7 +1241,19 @@ impl<W: Write> Driver<'_, W> {
                     None => state = UnitState::Encoding,
                 }
             }
+            let stale = unit.stamp != candidate.stamp;
+            // A failure stays one across a Ctrl-C and resume, unless the file has changed since or
+            // --retry-failures asks for it again (plan.md step 10).
+            let keep_failure = state == UnitState::Failed
+                && !self.opts.retry_failures
+                && unit.stamp.size == candidate.stamp.size
+                && unit.stamp.mtime_ns == candidate.stamp.mtime_ns;
             match state {
+                UnitState::Failed if keep_failure => {
+                    self.summary.already_settled += 1;
+                    remove_dir(&self.layout.unit_dir(unit.id))?;
+                    continue;
+                }
                 UnitState::Committed | UnitState::Skipped => {
                     self.summary.already_settled += 1;
                     // Staging left by a crash between settling and cleaning up (E6.2).
@@ -1231,7 +1269,6 @@ impl<W: Write> Driver<'_, W> {
                 }
                 _ => {}
             }
-            let stale = unit.stamp != candidate.stamp;
             let staging_lost = state == UnitState::Encoding && !self.layout.tasks_dir(unit.id).is_dir();
             if stale || staging_lost || matches!(state, UnitState::Failed | UnitState::Planning) {
                 remove_dir(&self.layout.unit_dir(unit.id))?;
@@ -1256,6 +1293,7 @@ impl<W: Write> Driver<'_, W> {
         loop {
             self.maintain_workers()?;
             self.pump_pulls();
+            self.pump_hashes();
             match self.mode {
                 Mode::Running => {
                     self.fill_window()?;
@@ -1726,6 +1764,13 @@ impl<W: Write> Driver<'_, W> {
                 self.settle(record.id, &record.path, UnitEnd::Skipped(SkipReason::Empty))?;
                 continue;
             }
+            if let Some(known) = self.known_failure(&record)? {
+                // Failed before and unchanged: not encoded again (plan.md step 10).
+                self.ledger.settle_unit(record.id, &UnitEnd::Failed(known))?;
+                self.settled += 1;
+                self.summary.failed_before += 1;
+                continue;
+            }
             let cached = self
                 .ledger
                 .cached_verdict(self.opts.job.name(), &record.path, record.stamp)?;
@@ -2049,6 +2094,77 @@ impl<W: Write> Driver<'_, W> {
     }
 
     /// Starts pulls of finished remote tasks while fewer than two are running per worker.
+    /// Says how many files here failed before and are left alone, and queues those recorded
+    /// without a hash (by an older xdo, or a run that ended first) to be hashed.
+    fn known_failures(&mut self, candidates: &[Candidate]) -> anyhow::Result<()> {
+        if matches!(self.opts.job, Job::Xd(_)) {
+            return Ok(());
+        }
+        let here: HashMap<&Path, FileStamp> =
+            candidates.iter().map(|c| (c.path.as_path(), c.stamp)).collect();
+        let mut known = 0;
+        for f in self.ledger.failures(Some(self.opts.job.name()))? {
+            let Some(&stamp) = here.get(f.path.as_path()) else {
+                continue;
+            };
+            if !f.matches(stamp) {
+                continue;
+            }
+            known += 1;
+            if f.xxh3.is_none() {
+                self.to_hash.push_back((f.path, stamp));
+            }
+        }
+        if known > 0 {
+            let line = if self.opts.retry_failures {
+                format!("Retrying {known} files that failed before (--retry-failures).")
+            } else {
+                format!(
+                    "{known} files failed before and are left alone: `xdo failures` lists them, and \
+                     --retry-failures encodes them again."
+                )
+            };
+            self.out.info(line);
+        }
+        Ok(())
+    }
+
+    /// The failure recorded for `record`'s file, as its unit's error, while the file is unchanged.
+    fn known_failure(&self, record: &UnitRecord) -> anyhow::Result<Option<String>> {
+        if self.opts.retry_failures || matches!(self.opts.job, Job::Xd(_)) {
+            return Ok(None);
+        }
+        Ok(self
+            .ledger
+            .failure(self.opts.job.name(), &record.path)?
+            .filter(|f| f.matches(record.stamp))
+            .map(|f| {
+                let hash = f.xxh3.map(|h| format!(", xxh3 {h}")).unwrap_or_default();
+                format!("failed before (run {}{hash}): {}", f.run_id, f.error)
+            }))
+    }
+
+    /// Hashes failed files for the failure record, a few at a time, while the run is running.
+    fn pump_hashes(&mut self) {
+        while self.mode == Mode::Running && self.hashing < HASHES_MAX {
+            let Some((path, stamp)) = self.to_hash.pop_front() else {
+                break;
+            };
+            self.hashing += 1;
+            self.cleaning += 1;
+            let file = path.clone();
+            spawn_unit_work(
+                &self.events_tx,
+                move || {
+                    xdo_zip::hash_file(&file)
+                        .map(|(_, xxh3)| xxh3)
+                        .map_err(|e| e.to_string())
+                },
+                move |result| Event::Hashed { path, stamp, result },
+            );
+        }
+    }
+
     fn pump_pulls(&mut self) {
         for wi in 0..self.workers.len() {
             while self.workers[wi].session.is_some()
@@ -2146,6 +2262,21 @@ impl<W: Write> Driver<'_, W> {
             Event::Planned { unit, result } => self.on_planned(unit, result),
             Event::Packed { unit, result } => self.on_packed(unit, result),
             Event::Published { unit, result } => self.on_published(unit, result),
+            Event::Hashed { path, stamp, result } => {
+                self.cleaning -= 1;
+                self.hashing -= 1;
+                match result {
+                    Ok(xxh3) => {
+                        self.ledger
+                            .set_failure_hash(self.opts.job.name(), &path, stamp, &xxh3)?;
+                    }
+                    Err(e) => self
+                        .out
+                        .debug(format_args!("could not hash {}: {e}", path.display())),
+                }
+                self.pump_hashes();
+                Ok(())
+            }
             Event::Cleaned(result) => {
                 self.cleaning -= 1;
                 if let Err(e) = result {
@@ -2753,6 +2884,30 @@ impl<W: Write> Driver<'_, W> {
 
     fn settle(&mut self, id: i64, path: &Path, end: UnitEnd) -> anyhow::Result<()> {
         self.ledger.settle_unit(id, &end)?;
+        // The failure record (plan.md step 10). `xd` is fd: it runs every command each time.
+        if !matches!(self.opts.job, Job::Xd(_)) {
+            let job = self.opts.job.name();
+            match &end {
+                UnitEnd::Failed(e) => {
+                    let stamp = self.ledger.unit(id)?.stamp;
+                    self.ledger.record_failure(
+                        job,
+                        path,
+                        stamp,
+                        e,
+                        &self.layout.run_id,
+                        xdo_ledger::now_ms(),
+                    )?;
+                    self.to_hash.push_back((path.to_path_buf(), stamp));
+                    self.pump_hashes();
+                }
+                _ => {
+                    if self.ledger.failure(job, path)?.is_some() {
+                        self.ledger.forget_failure(job, path)?;
+                    }
+                }
+            }
+        }
         self.settled += 1;
         self.settles.add(Instant::now(), 1);
         let progress = format!(
@@ -2978,6 +3133,9 @@ pub fn summary_text(s: &Summary) -> String {
     }
     if s.failed > 0 {
         let _ = write!(text, ", {} FAILED", s.failed);
+    }
+    if s.failed_before > 0 {
+        let _ = write!(text, ", {} failed before (not retried)", s.failed_before);
     }
     if s.already_settled > 0 {
         let _ = write!(text, ", {} finished earlier", s.already_settled);

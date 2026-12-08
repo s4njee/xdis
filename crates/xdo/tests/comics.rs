@@ -275,7 +275,7 @@ fn in_place_converts_every_page_and_keeps_the_rest() {
 }
 
 #[test]
-fn a_failed_page_keeps_the_original_and_a_rerun_retries_it() {
+fn a_failed_page_keeps_the_original_and_is_not_encoded_again() {
     let env = Env::new();
     let path = env.lib().join("Bad.cbz");
     write_zip(
@@ -312,18 +312,56 @@ fn a_failed_page_keeps_the_original_and_a_rerun_retries_it() {
     assert!(log.contains("broken page"), "{log}");
     assert!(leftovers(&env.lib()).is_empty());
 
-    // The run stays active; rerunning resumes it and retries only the failed archive.
-    let again = env.xdo(&["run", "comics-avif", "library", "--in-place"], &[]);
+    // The failure is recorded with the file's hash, for processing later.
+    let xxh3 = xdo_zip::hash_file(&path).unwrap().1;
+    let listed = stdout(&env.xdo(&["failures", "--tsv"], &[]));
+    let fields: Vec<&str> = listed.trim_end().split('\t').collect();
+    assert_eq!(fields[0], "comics-avif", "{listed}");
+    assert_eq!(fields[1], xxh3, "{listed}");
+    assert_eq!(fields[2], original.len().to_string(), "{listed}");
+    assert!(fields[6].ends_with("library/Bad.cbz"), "{listed}");
+    assert!(fields[7].starts_with("Page 2 002.jpg: "), "{listed}");
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+
+    // A rerun resumes the run and leaves the failed archive alone: nothing is encoded.
+    let log_path = env.path().join("encodes.log");
+    let log_s = log_path.to_str().unwrap();
+    let again = env.xdo(
+        &["run", "comics-avif", "library", "--in-place"],
+        &[("XDO_FAKE_LOG", log_s)],
+    );
     assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
     let err = stderr(&again);
     assert!(err.contains("Resuming run"), "{err}");
+    assert!(err.contains("1 files failed before and are left alone"), "{err}");
+    assert!(err.contains("2 finished earlier"), "{err}");
+    assert_eq!(encodes(&log_path), 0, "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    // A new run (--fresh) leaves it alone too: the failure record outlives runs.
+    let fresh = env.xdo(
+        &["run", "comics-avif", "library", "--in-place", "--fresh"],
+        &[("XDO_FAKE_LOG", log_s)],
+    );
+    let err = stderr(&fresh);
+    assert!(err.contains("1 failed before (not retried)"), "{err}");
+    assert_eq!(encodes(&log_path), 0, "{err}");
+
+    // --retry-failures encodes it again; once it converts, the record forgets it.
+    let retry = env.xdo(
+        &["run", "comics-avif", "library", "--in-place", "--retry-failures"],
+        &[],
+    );
+    assert_eq!(retry.status.code(), Some(0), "{}", stderr(&retry));
+    let err = stderr(&retry);
     assert!(
         err.contains("converted Bad.cbz") && !err.contains("converted Good.cbz"),
         "{err}"
     );
-    assert!(err.contains("1 finished earlier"), "{err}");
     let names: Vec<String> = members(&path).into_iter().map(|(n, _)| n).collect();
     assert_eq!(names, ["001.avif", "002.avif", "003.avif"]);
+    let listed = stdout(&env.xdo(&["failures"], &[]));
+    assert_eq!(listed.trim(), "No failures recorded.", "{listed}");
 }
 
 #[test]
@@ -2569,4 +2607,34 @@ fn ctrl_c_during_the_scan_stops_at_once() {
     let out = env.xdo(&args, &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_all_converted(&env, 2, 4);
+}
+
+/// A failure holds only while the file is the one that failed: once it is replaced (repaired, say),
+/// the next run, resumed or new, encodes it.
+#[test]
+fn a_changed_file_is_no_longer_a_known_failure() {
+    let env = Env::new();
+    let path = env.lib().join("Book 0.cbz");
+    write_zip(
+        &path,
+        &[
+            ("001.jpg", b"good", CompressionMethod::Stored),
+            ("002.jpg", b"BADPAGE", CompressionMethod::Stored),
+        ],
+    );
+    let args = ["run", "comics-avif", "library", "--in-place"];
+    let out = env.xdo(&args, &[("XDO_FAKE_FAIL", "1")]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // The repaired file is a different size: the resumed run encodes it.
+    book(&path, 3);
+    let again = env.xdo(&args, &[]);
+    let err = stderr(&again);
+    assert_eq!(again.status.code(), Some(0), "{err}");
+    assert!(err.contains("converted Book 0.cbz"), "{err}");
+    assert_all_converted(&env, 1, 3);
+    assert_eq!(
+        stdout(&env.xdo(&["failures"], &[])).trim(),
+        "No failures recorded."
+    );
 }

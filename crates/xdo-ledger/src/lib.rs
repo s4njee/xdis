@@ -9,6 +9,7 @@
 //!   between Rust releases.)
 //! - Paths are stored as raw bytes (`BLOB`), so non-UTF-8 names survive.
 
+mod failures;
 mod fingerprints;
 mod intents;
 mod runs;
@@ -25,6 +26,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
+pub use failures::FailureRecord;
 pub use fingerprints::{Decision, MixedPolicy};
 pub use intents::CommitIntent;
 pub use runs::{OpenedRun, RunRecord, RunSpec, RunSummary};

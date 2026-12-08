@@ -58,6 +58,15 @@ enum Command {
     Runs,
     /// Show a run's progress from the ledger, also while it runs [default: the newest active run]
     Status { run: Option<String> },
+    /// List the files that failed, with their xxh3, kept for processing later (runs skip them)
+    Failures {
+        /// Only this job's failures, such as comics-avif [default: every job]
+        #[arg(long)]
+        job: Option<String>,
+        /// Tab-separated, one file a line: job, xxh3, size, mtime_ns, failed_at, run, path, error
+        #[arg(long)]
+        tsv: bool,
+    },
     /// Reach every worker: fingerprints, differences, and a push and pull over ssh
     Doctor {
         /// Check only this worker; repeat for several [default: every worker]
@@ -166,6 +175,10 @@ struct ComicsAvifArgs {
     /// Exclude this worker, without asking, if its fingerprint differs; repeatable
     #[arg(long, value_name = "NAME")]
     exclude_worker: Vec<String>,
+    /// Encode files that failed before again: those this run settled as failed, and those in the
+    /// failure record (`xdo failures`), which are otherwise left alone
+    #[arg(long)]
+    retry_failures: bool,
     /// Start even though czbtoavif seems to be running
     #[arg(long)]
     ignore_czbtoavif: bool,
@@ -230,6 +243,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             comics_avif(&config, &db, args.run, cli.verbose, job)
         }
         Command::Runs => runs(&db),
+        Command::Failures { job, tsv } => failures(&db, job.as_deref(), tsv),
         Command::Status { run } => status(&db, run.as_deref()),
         Command::Doctor { workers } => doctor(&config, &db, &workers),
         Command::Clean { run, yes, abandon } => clean(&config, &db, &run, yes, abandon),
@@ -368,6 +382,7 @@ fn comics_avif(
         accept_mismatch: args.accept_mismatch.clone(),
         exclude_workers: args.exclude_worker.clone(),
         ignore_czbtoavif: args.ignore_czbtoavif,
+        retry_failures: args.retry_failures,
         page_timeout: std::time::Duration::from_secs(args.page_timeout.max(1)),
         drain_timeout: std::time::Duration::from_secs(args.drain_timeout),
         verbose,
@@ -417,7 +432,8 @@ fn comics_avif(
     }
     if summary.failed > 0 {
         eprintln!(
-            "Errors are in {}. Rerun the same command to retry the failed archives.",
+            "Errors are in {}. `xdo failures` lists the failed files with their xxh3; a rerun leaves \
+             them alone, and --retry-failures encodes them again.",
             opts.root()
                 .join(guard::XDO_DIR)
                 .join("runs")
@@ -426,6 +442,64 @@ fn comics_avif(
                 .display()
         );
         return Ok(exit::FAILED);
+    }
+    Ok(exit::OK)
+}
+
+fn failures(db: &Path, job: Option<&str>, tsv: bool) -> anyhow::Result<u8> {
+    if !db.exists() {
+        println!("No failures recorded ({} does not exist yet).", db.display());
+        return Ok(exit::OK);
+    }
+    let ledger = Ledger::open_read_only(db)?;
+    let failures = ledger.failures(job)?;
+    let mut out = std::io::stdout().lock();
+    if tsv {
+        // Tabs and newlines inside a field would break the format; they become spaces.
+        let field = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        for f in &failures {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                f.job,
+                f.xxh3.as_deref().unwrap_or(""),
+                f.size,
+                f.mtime_ns,
+                format_utc_ms(f.failed_at),
+                f.run_id,
+                field(&f.path.to_string_lossy()),
+                field(f.error.lines().next().unwrap_or(""))
+            )?;
+        }
+        return Ok(exit::OK);
+    }
+    if failures.is_empty() {
+        println!("No failures recorded.");
+        return Ok(exit::OK);
+    }
+    for f in &failures {
+        writeln!(
+            out,
+            "{}  {:>10}  {}  {}  {}\n    {}",
+            f.xxh3.as_deref().unwrap_or("(not hashed yet)"),
+            comics::human_bytes(f.size),
+            format_utc_ms(f.failed_at),
+            f.job,
+            f.path.display(),
+            f.error.lines().next().unwrap_or("")
+        )?;
+    }
+    let unhashed = failures.iter().filter(|f| f.xxh3.is_none()).count();
+    writeln!(
+        out,
+        "{} files failed; a run leaves each alone while it is unchanged (--retry-failures encodes them again).",
+        failures.len()
+    )?;
+    if unhashed > 0 {
+        writeln!(
+            out,
+            "{unhashed} are not hashed yet: the next run over their folder hashes them."
+        )?;
     }
     Ok(exit::OK)
 }

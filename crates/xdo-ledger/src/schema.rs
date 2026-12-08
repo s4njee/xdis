@@ -6,7 +6,30 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{Error, Result};
 
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3];
+
+/// Version 3: archives a job could not convert, shared by all runs (plan.md step 10). A run skips
+/// a file listed here while its size and mtime still match, so neither a resume nor a new run
+/// encodes it again; `xxh3` (hex, of the whole file) identifies the content for processing it
+/// later. Failed units already in the ledger are carried over, unhashed.
+const V3: &str = r#"
+CREATE TABLE failures (
+    job        TEXT NOT NULL,
+    path       BLOB NOT NULL,
+    size       INTEGER NOT NULL,
+    mtime_ns   INTEGER NOT NULL,
+    xxh3       TEXT,
+    error      TEXT NOT NULL,
+    run_id     TEXT NOT NULL,
+    failed_at  INTEGER NOT NULL,
+    PRIMARY KEY (job, path)
+) STRICT;
+INSERT OR REPLACE INTO failures (job, path, size, mtime_ns, xxh3, error, run_id, failed_at)
+    SELECT r.job, u.path, u.size, u.mtime_ns, NULL, COALESCE(u.error, 'failed'), u.run_id, u.updated_at
+    FROM units u JOIN runs r ON r.id = u.run_id
+    WHERE u.state = 'failed' AND COALESCE(u.error, '') != 'the source archive is gone'
+    ORDER BY u.updated_at;
+"#;
 
 /// Version 2: what to do with an archive whose chunks have different calibration output (E8.6),
 /// asked once per run.

@@ -452,6 +452,42 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_to_v3_carries_failed_units_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("xdo.db");
+        let mut ledger = Ledger::open(&path).unwrap();
+        let run = ledger.open_run(&spec(json!({})), false).unwrap().run;
+        // A ledger from before V3: its failed units are all it knows of failures.
+        ledger
+            .conn()
+            .execute_batch(&format!(
+                "DROP TABLE failures; PRAGMA user_version = 2;
+                 INSERT INTO units (run_id, path, ordinal, size, mtime_ns, dev, ino, ctime_ns, state, error, updated_at) VALUES
+                   ('{0}', x'61', 0, 7, 9, 0, 0, 0, 'failed', 'bad page', 5),
+                   ('{0}', x'62', 1, 0, 0, 0, 0, 0, 'failed', 'the source archive is gone', 6),
+                   ('{0}', x'63', 2, 0, 0, 0, 0, 0, 'committed', NULL, 7)",
+                run.id
+            ))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&path).unwrap();
+        let failures = ledger.failures(None).unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let f = &failures[0];
+        assert_eq!(
+            (
+                f.path.as_path(),
+                f.size,
+                f.mtime_ns,
+                f.xxh3.as_deref(),
+                f.error.as_str(),
+                f.run_id.as_str()
+            ),
+            (std::path::Path::new("a"), 7, 9, None, "bad page", run.id.as_str())
+        );
+    }
+
+    #[test]
     fn list_counts_units_by_state() {
         let (_dir, mut ledger) = ledger();
         let run = ledger.open_run(&spec(json!({})), false).unwrap().run;
