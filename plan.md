@@ -1003,7 +1003,7 @@ Step 10 notes (2026-12-08, the full Dekai run):
 
   ```
   target/release/xdo run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
-      --open-units 4 --accept-mismatch 81a9aa74e72dc743
+      --open-units 4 --accept-mismatch cfdfb9dfd48604bb
   ```
 
   - `xdo doctor` shows apollo's fingerprint differing only in version strings (dav1d, aom and
@@ -1040,6 +1040,38 @@ Step 10 notes (2026-12-08, the full Dekai run):
   - The worker rows count only tasks that were sent and not yet finished, so an ssh worker can show
     as briefly idle (1/24) while its pulls finish. That happened even while apollo was running 22
     encoders at 97% CPU.
+- After 14 minutes and 1,423 archives, none had been converted: 1,372 were skipped and 51 failed.
+  That is not a fault.
+  - The earlier czbtoavif runs got through roughly the B's. B archives are already AVIF, and
+    everything sampled from D on is still original.
+  - What is left before that point is mostly what czbtoavif failed on too. czbtoavif fails a book
+    when any page fails and keeps the original, and xdo keeps the same rule. The pages it fails on
+    include CMYK JPEGs ("Unsupported color conversion request"), GIF or other files named `.jpg`,
+    and corrupt PNGs.
+  - Real conversions start past that point.
+- The live view (requested 2026-12-08: "a detailed progress view that shows btop like statistics for
+  both machines", styled after xs-rs):
+  - Workers send `FromWorker::Host` every `STATS_SECS` (1 s), from `crates/xdo/src/host.rs`. A
+    sample has per-CPU use, clock, temperature (k10temp, coretemp or a thermal zone), load, memory
+    and swap, network rates (virtual interfaces left out) and disk rates (whole disks only, not
+    partitions, md or dm). It also has uptime and the CPUs xdo may use. A machine without `/proc`
+    sends none.
+  - `crates/xdo/src/view.rs` draws the run: state, elapsed time, and an estimate of what is left
+    from the last 10 minutes of settled archives, shown after 2 minutes. Then the progress bar and
+    the bytes converted.
+  - Then a panel per machine: CPU model, threads and uptime; a sparkline of CPU use over the last
+    240 samples; average use, clock, temperature and load; a meter per CPU, numbered down the
+    columns like btop, with xdo's own CPUs in green; memory and swap; network and disk; and xdo's
+    slots, pages a minute and transfers. Then the open archives.
+  - The look is xs-rs's (`rs/xs-rs/src/progress.rs` on the xs-rs branches):
+    - rich-style `━` bars with half cells, NERV red on a crimson track, EVA-01 green when full;
+    - sizes in amber, rates in alert red, times in Unit-01 purple, loads from green through amber
+      to red;
+    - the same palette detection (NO_COLOR, TERM, COLORTERM), ASCII when the locale isn't UTF-8,
+      and one synchronized update per redraw (`?2026h`/`?2026l`).
+  - The size comes from the terminal (`terminal_size`). When the screen is short, the per-CPU meters
+    go first, then the panels become one line each, then fewer open archives are shown.
+  - Pipes still get the summary line every 10 s.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
