@@ -904,6 +904,32 @@ Step 8 notes (E13, `xd`):
     placeholder has no program fingerprint.
   - The real apollo and Mac runs are step 9.
 
+Step 9 notes (2026-12-08, rehearsal of E12.3):
+- apollo is reachable over the 10G link as `apollo` and is set up (`docs/hosts.md`). The Mac is down.
+- Set: copies of 5 Dekai archives (Zombie… to Zomviguarna, 303.7 MiB, 770 pages, the largest 222 MiB) in
+  `target/rehearse`, never the live tree. Workers: local with 2 slots (czbtoavif was using this machine), and
+  apollo with 20.
+- Reference run: 51 s, 303.7 MiB → 187.3 MiB, apollo at 20/20 for most of it. Interrupted run: abort (two
+  Ctrl-C, exit 130), drain (one Ctrl-C, exit 130), apollo's worker killed (reported lost, reconnected after
+  5 s, run finished), resuming each time. Every archive verifies, with names and order as in the source.
+- Found and fixed:
+  - In-place `.zip` conversion wrote a `.cbz` beside the original (a step 8a regression).
+  - The display counted queued and transferring tasks as busy.
+  - ssh control sockets passed the Unix socket path limit under a deep state folder.
+  - The runbook's Dekai path was wrong.
+- Byte identity: two pages (of 770) differed between the runs, each encoded on a different host. Cause:
+  CachyOS's build of libavif 1.4.2 on this machine and Arch's on apollo encode some pages differently.
+  aom's version (3.15.2 or 3.15.3) and libyuv make no difference, and loading this machine's
+  `libavif.so` on apollo gives identical bytes. The three tiny calibration images did not show this, so
+  a 256×256 synthetic texture was added to the calibration set. It does show the difference: doctor now
+  reports apollo as not byte-identical. ghostscript was installed on apollo so the sRGB profile matches
+  (it fixed the gray-ICC calibration).
+- Still to do for E12.3 proper:
+  - 50 archives on the RAID.
+  - Throughput against czbtoavif, once czbtoavif is not running.
+  - The cable pull, done by hand.
+  - A decision on byte identity across hosts (see hosts.md).
+
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
    - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
@@ -920,9 +946,8 @@ Step 8 notes (E13, `xd`):
 6. *Done (`xdo doctor` came with step 7).* **E8**: mismatch detection and prompts.
 7. *Done.* **E10**: the display and the remaining commands, including `xdo doctor` from E8.4.
 8. *Done, except `--direct` (E9.2).* **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
-9. **E12.3**: real acceptance, then the full Dekai run. *Blocked:* on 2026-12-08 neither apollo nor the Mac
-   answered ssh (port 22 timed out), and the installs in `docs/hosts.md` are still to do. The runbook is
-   `docs/acceptance.md`.
+9. **E12.3**: real acceptance, then the full Dekai run. The runbook is `docs/acceptance.md`. *Rehearsed,
+   not yet passed* (see the step 9 notes).
 
 Do not start the full-library run until E7.3, E6.3 and E12.3 pass.
 

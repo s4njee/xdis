@@ -152,11 +152,17 @@ pub fn encode_page(tools: &Tools, image: &Path, avif: &Path, cancel: &CancelToke
 /// The calibration set (plan.md E8.1): tiny images built into the binary, which every worker
 /// encodes so that differences in output bytes show before any archive is converted. They cover a
 /// color JPEG, an RGBA PNG, and a grayscale JPEG with a gray ICC profile, which takes the
-/// ImageMagick fallback. The gray profile is a minimal gamma-2.2 profile written for xdo.
-pub const CALIBRATION: [(&str, &[u8]); 3] = [
+/// ImageMagick fallback. The gray profile is a minimal gamma-2.2 profile written for xdo. The
+/// tiny images agree across some encoder versions that real pages do not, so a 256×256 synthetic
+/// texture (`calibration/texture.py`) is encoded too: it tells aom 3.15.2 from 3.15.3.
+pub const CALIBRATION: [(&str, &[u8]); 4] = [
     ("color.jpg", include_bytes!("../calibration/color.jpg")),
     ("rgba.png", include_bytes!("../calibration/rgba.png")),
     ("gray-icc.jpg", include_bytes!("../calibration/gray-icc.jpg")),
+    (
+        "texture-rgba.png",
+        include_bytes!("../calibration/texture-rgba.png"),
+    ),
 ];
 
 /// Encodes the calibration set in `dir` (created, then removed) exactly as pages are encoded, and

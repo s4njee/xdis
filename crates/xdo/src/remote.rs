@@ -44,6 +44,27 @@ pub fn sh_path(path: &str) -> String {
     }
 }
 
+/// Where ssh's control sockets go: `dir`, unless the socket paths would pass the 104-byte limit of
+/// a Unix socket path (`%C` is 40 characters, and ssh adds a 17-character suffix while it binds).
+/// Then a short folder of this user's: `$XDG_RUNTIME_DIR/xdo-ssh` or `/tmp/xdo-ssh-$USER`.
+fn socket_dir(dir: &Path) -> io::Result<PathBuf> {
+    const SOCKET_NAME: usize = 1 + 40 + 17;
+    if dir.as_os_str().len() + SOCKET_NAME < 104 {
+        return Ok(dir.to_path_buf());
+    }
+    let short = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(run) => PathBuf::from(run).join("xdo-ssh"),
+        None => PathBuf::from(format!(
+            "/tmp/xdo-ssh-{}",
+            std::env::var("USER").unwrap_or_else(|_| "user".into())
+        )),
+    };
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&short)?;
+    fs::set_permissions(&short, fs::Permissions::from_mode(0o700))?;
+    Ok(short)
+}
+
 /// One ssh worker host, reached through xdo's private ssh config.
 #[derive(Debug, Clone)]
 pub struct Ssh {
@@ -57,6 +78,7 @@ impl Ssh {
     pub fn new(dir: &Path, name: &str, host: &str) -> io::Result<Ssh> {
         fs::create_dir_all(dir)?;
         let config = dir.join(format!("{name}.conf"));
+        let sockets = socket_dir(dir)?;
         let text = format!(
             "# Written by xdo for worker {name}; rewritten on every run.\n\
              Host *\n  \
@@ -69,7 +91,7 @@ impl Ssh {
              ServerAliveCountMax 3\n  \
              ConnectTimeout 10\n\
              Include ~/.ssh/config\n",
-            dir.display()
+            sockets.display()
         );
         fs::write(&config, text)?;
         Ok(Ssh {
@@ -364,6 +386,17 @@ fn tree_hash(root: &Path, files: &[PathBuf]) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_sockets_fit_a_unix_socket_path() {
+        let short = Path::new("/home/u/.local/state/xdo/ssh");
+        assert_eq!(socket_dir(short).unwrap(), short);
+        let long = PathBuf::from(format!("/home/u/{}/state/xdo/ssh", "x".repeat(60)));
+        let used = socket_dir(&long).unwrap();
+        assert_ne!(used, long);
+        assert!(used.as_os_str().len() + 58 < 104, "{}", used.display());
+        assert!(used.is_dir());
+    }
 
     #[test]
     fn shell_quoting() {

@@ -181,7 +181,10 @@ fn calibration_is_deterministic_and_quick() {
     let second = xdo_jobs::comics::calibrate(&tools, &dir.path().join("b"), &CancelToken::new());
     assert_eq!(first, second);
     let names: Vec<&str> = first.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["color.jpg", "rgba.png", "gray-icc.jpg"]);
+    assert_eq!(
+        names,
+        ["color.jpg", "rgba.png", "gray-icc.jpg", "texture-rgba.png"]
+    );
     for (name, hash) in &first {
         assert_eq!(hash.len(), 32, "{name}: {hash}");
     }

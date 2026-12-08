@@ -107,7 +107,13 @@ mod tests {
         let err = lock(dir.path()).unwrap_err().to_string();
         assert!(err.contains("another xdo run"), "{err}");
         drop(first);
-        lock(dir.path()).unwrap();
+        // A process another test forks at that moment holds the descriptor, and with it the
+        // lock, until it execs: retry briefly.
+        let started = std::time::Instant::now();
+        while let Err(e) = lock(dir.path()) {
+            assert!(started.elapsed().as_secs() < 2, "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

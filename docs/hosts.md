@@ -64,7 +64,12 @@ Set up on 2026-12-08:
 - xs-rs: the pinned build (`git f8759509e268`), copied from `~/.local/bin/xs-rs` here. Do not use
   `xs-rs --install apollo` for this: it installs the GitHub 0.1.0 release, which reports no commit.
 
-These differ from this box (CachyOS builds of aom 3.15.3 and ImageMagick 7.1.2-36), so expect the E8
-mismatch prompt and compare outputs before accepting apollo for a production run.
+- ghostscript 10.08.0 (same way), for the sRGB profile `/usr/share/ghostscript/iccprofiles/srgb.icc`,
+  which this box uses. Without it, apollo fell back to colord's profile, and gray ICC pages differed.
+
+Byte identity: CachyOS's build of libavif 1.4.2 here and Arch's on apollo encode some pages differently
+(2 of 770 in the rehearsal). Tested with libraries loaded from a temporary folder on apollo: Arch's aom
+3.15.3 and this box's libaom and libyuv change nothing, and this box's `libavif.so` gives identical bytes.
+The calibration texture shows the difference, so `xdo doctor` and every run ask before accepting apollo.
 
 Use the same checks as for the Mac, with `apollo` as the host.
