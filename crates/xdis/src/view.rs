@@ -1,7 +1,7 @@
-//! The live view's look, after xs-rs's progress display (xsyncv4 `rs/xs-rs/src/progress.rs`):
-//! rich-style `━` bars with half cells, crimson on a dark crimson track that turns EVA-01 green
-//! when full, sizes in amber, rates in alert red, times in Unit-01 purple. Each machine gets a
-//! btop-like panel: CPU history, a meter per CPU, memory, network, disk and xdis's own share.
+//! The live view's look: greyscale text in shades, and thin pip-style `━` bars with half cells,
+//! crimson where filled on a grey track. Temperatures go from green to red. Each machine gets a
+//! btop-like panel: CPU history, a meter per CPU, temperatures, memory, network, disk and xdis's
+//! own share. The bar glyphs and palette detection came from xs-rs's progress display.
 
 use std::io::{self, IsTerminal};
 use std::time::Duration;
@@ -71,39 +71,46 @@ impl Style {
 
 type Rgb = (u8, u8, u8);
 
-/// Crimson in place of xs-rs's brighter NERV red (asked for on 2026-12-08), on a deeper track.
+/// Greyscale, in shades, except for the bars (asked 2026-12-08: "remove almost all color and make
+/// it greyscale, except for progress/activity/temperature bars that are crimson red", "use
+/// different shades of grey"). Temperatures go from green to red.
 const CRIMSON: Rgb = (220, 20, 60);
-const EVA_GREEN: Rgb = (140, 255, 46);
-const CRIMSON_TRACK: Rgb = (58, 6, 20);
-const AMBER: Rgb = (255, 140, 0);
-/// Rates: a lighter crimson, to read as text.
-const CRIMSON_LIGHT: Rgb = (236, 64, 96);
-const UNIT01_PURPLE: Rgb = (176, 112, 255);
-const RULE: Rgb = (104, 24, 42);
-/// Text on the TUI's black background.
-const PLAIN: Rgb = (214, 214, 220);
-const DIM: Rgb = (122, 114, 126);
+/// pip's bar track (rich's `bar.back`, grey23): the bars are thin lines, coloured where filled.
+const TRACK: Rgb = (58, 58, 58);
+const RULE: Rgb = (84, 84, 84);
+const DIM: Rgb = (122, 122, 122);
+const RATE: Rgb = (160, 160, 160);
+const SIZE: Rgb = (178, 178, 178);
+const TIME: Rgb = (192, 192, 192);
+const PLAIN: Rgb = (208, 208, 208);
+const LIVE: Rgb = (242, 242, 242);
+/// Temperatures: cool green, amber, hot red.
+const COOL: Rgb = (64, 200, 96);
+const WARM: Rgb = (232, 176, 32);
+const HOT: Rgb = (224, 24, 40);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Ink {
     Plain,
     Dim,
-    /// Rules and the empty part of a meter.
+    /// Rules and box borders.
     Rule,
-    /// A machine's name, xdis's own CPUs, "ok".
+    /// A machine's name, xdis's own CPUs.
     Live,
-    /// A progress bar's filled part, and percentages.
+    /// A bar's filled part: progress, load, activity.
     Fill,
     /// A full progress bar.
     Done,
-    /// A progress bar's track.
+    /// A bar's track.
     Track,
     Size,
     Rate,
     Time,
     Failed,
-    /// How loaded something is, 0-100: green, then amber, then red.
+    /// How loaded something is, 0-100, as a number: brighter grey when higher.
     Level(u8),
+    /// How hot a sensor is, 0-100: green, then amber, then red.
+    Heat(u8),
 }
 
 fn blend(from: Rgb, to: Rgb, amount: f32) -> Rgb {
@@ -112,11 +119,15 @@ fn blend(from: Rgb, to: Rgb, amount: f32) -> Rgb {
 }
 
 fn level_rgb(level: u8) -> Rgb {
-    let l = level.min(100) as f32;
-    if l <= 50.0 {
-        blend(EVA_GREEN, AMBER, l / 50.0)
+    blend(DIM, LIVE, f32::from(level.min(100)) / 100.0)
+}
+
+fn heat_rgb(heat: u8) -> Rgb {
+    let h = f32::from(heat.min(100));
+    if h <= 50.0 {
+        blend(COOL, WARM, h / 50.0)
     } else {
-        blend(AMBER, CRIMSON, (l - 50.0) / 50.0)
+        blend(WARM, HOT, (h - 50.0) / 50.0)
     }
 }
 
@@ -151,20 +162,20 @@ impl Ink {
         let (rgb, basic) = match self {
             Ink::Plain => return None,
             Ink::Dim => return Some("2".into()),
-            Ink::Rule => (RULE, "2;31"),
-            Ink::Live => (EVA_GREEN, "92"),
-            Ink::Fill => (CRIMSON, "31"),
-            Ink::Done => (EVA_GREEN, "92"),
-            Ink::Track => (CRIMSON_TRACK, "2;31"),
-            Ink::Size => (AMBER, "33"),
-            Ink::Rate => (CRIMSON_LIGHT, "31"),
-            Ink::Time => (UNIT01_PURPLE, "35"),
-            Ink::Failed => return Some(format!("1;{}", Ink::Fill.sgr(palette)?)),
-            Ink::Level(l) => (
-                level_rgb(l),
-                match l {
-                    0..=49 => "92",
-                    50..=79 => "93",
+            Ink::Rule => (RULE, "90"),
+            Ink::Live => (LIVE, "97"),
+            Ink::Fill | Ink::Done => (CRIMSON, "31"),
+            Ink::Track => (TRACK, "90"),
+            Ink::Size => (SIZE, "37"),
+            Ink::Rate => (RATE, "37"),
+            Ink::Time => (TIME, "37"),
+            Ink::Failed => return Some(format!("1;{}", Ink::Live.sgr(palette)?)),
+            Ink::Level(l) => (level_rgb(l), if l >= 80 { "97" } else { "37" }),
+            Ink::Heat(h) => (
+                heat_rgb(h),
+                match h {
+                    0..=49 => "32",
+                    50..=79 => "33",
                     _ => "31",
                 },
             ),
@@ -187,14 +198,15 @@ impl Ink {
             Ink::Plain => base.fg(rgb(PLAIN)),
             Ink::Dim => base.fg(rgb(DIM)),
             Ink::Rule => base.fg(rgb(RULE)),
-            Ink::Live | Ink::Done => base.fg(rgb(EVA_GREEN)),
-            Ink::Fill => base.fg(rgb(CRIMSON)),
-            Ink::Track => base.fg(rgb(CRIMSON_TRACK)),
-            Ink::Size => base.fg(rgb(AMBER)),
-            Ink::Rate => base.fg(rgb(CRIMSON_LIGHT)),
-            Ink::Time => base.fg(rgb(UNIT01_PURPLE)),
-            Ink::Failed => base.fg(rgb(CRIMSON)).add_modifier(Modifier::BOLD),
+            Ink::Live => base.fg(rgb(LIVE)),
+            Ink::Fill | Ink::Done => base.fg(rgb(CRIMSON)),
+            Ink::Track => base.fg(rgb(TRACK)),
+            Ink::Size => base.fg(rgb(SIZE)),
+            Ink::Rate => base.fg(rgb(RATE)),
+            Ink::Time => base.fg(rgb(TIME)),
+            Ink::Failed => base.fg(rgb(LIVE)).add_modifier(Modifier::BOLD),
             Ink::Level(l) => base.fg(rgb(level_rgb(l))),
+            Ink::Heat(h) => base.fg(rgb(heat_rgb(h))),
         }
     }
 }
@@ -304,8 +316,8 @@ impl Line {
     }
 }
 
-/// A progress bar `w` columns wide, xs-rs's: `━` runs, red then green when full, on a crimson
-/// track, with a half cell at the edge. Without colour the track needs other glyphs to show.
+/// A progress bar `w` columns wide, pip's: `━` runs, crimson on a grey track, with a half cell at
+/// the edge. Without colour the track needs other glyphs to show.
 pub(crate) fn push_bar(line: &mut Line, frac: f64, w: usize, style: Style) {
     let frac = if frac.is_finite() {
         frac.clamp(0.0, 1.0)
@@ -342,29 +354,41 @@ pub(crate) fn push_bar(line: &mut Line, frac: f64, w: usize, style: Style) {
     line.push(Ink::Track, "━".repeat(rest));
 }
 
-/// A load meter, btop's: cells coloured by how loaded, on a dim track.
+/// A load meter, pip-style like the progress bar: a thin line, crimson where filled, grey after.
 pub(crate) fn push_meter(line: &mut Line, percent: u8, w: usize, style: Style) {
-    let filled = (usize::from(percent.min(100)) * w).div_ceil(100).min(w);
-    let filled = if percent > 0 { filled.max(1) } else { 0 };
-    let (on, off) = match (style.palette, style.unicode) {
-        (Palette::None, true) => ("■", "·"),
-        (_, true) => ("■", "■"),
-        (_, false) => ("|", "."),
-    };
-    line.push(Ink::Level(percent), on.repeat(filled));
-    line.push(Ink::Rule, off.repeat(w - filled));
+    let percent = percent.min(100);
+    if style.palette == Palette::None || !style.unicode {
+        let full = (usize::from(percent) * w).div_ceil(100).min(w);
+        let (on, off) = if style.unicode { ("━", "─") } else { ("#", "-") };
+        line.push(Ink::Plain, format!("{}{}", on.repeat(full), off.repeat(w - full)));
+        return;
+    }
+    let halves = (usize::from(percent) * w * 2).div_ceil(100).min(w * 2);
+    let (full, half) = (halves / 2, halves % 2);
+    let ink = Ink::Fill;
+    line.push(ink, "━".repeat(full));
+    if half == 1 {
+        line.push(ink, "╸");
+    }
+    let mut rest = w - full - half;
+    if rest > 0 && half == 0 && full > 0 {
+        line.push(Ink::Track, "╺");
+        rest -= 1;
+    }
+    line.push(Ink::Track, "━".repeat(rest));
 }
 
-/// The last `w` values (0-100) as a sparkline, each cell coloured by its value.
+/// The last `w` values (0-100) as a fine braille line, one to four dots high, in crimson; an idle
+/// moment is a grey baseline.
 pub(crate) fn push_sparkline(line: &mut Line, values: &[u8], w: usize, style: Style) {
-    const BLOCKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-    const ASCII: [&str; 8] = ["_", ".", ":", "-", "=", "+", "*", "#"];
-    let glyphs = if style.unicode { &BLOCKS } else { &ASCII };
+    const DOTS: [&str; 5] = ["⣀", "⣀", "⣤", "⣶", "⣿"];
+    const ASCII: [&str; 5] = ["_", ".", ":", "=", "#"];
+    let glyphs = if style.unicode { &DOTS } else { &ASCII };
     let shown = &values[values.len().saturating_sub(w)..];
     line.push(Ink::Plain, " ".repeat(w - shown.len()));
     for &v in shown {
-        let step = (usize::from(v.min(100)) * 7 + 50) / 100;
-        line.push(Ink::Level(v), glyphs[step]);
+        let step = (usize::from(v.min(100)) * 4 + 50) / 100;
+        line.push(if step == 0 { Ink::Track } else { Ink::Fill }, glyphs[step]);
     }
 }
 
@@ -665,7 +689,7 @@ pub(crate) fn heat(label: &str, celsius: f32) -> u8 {
 }
 
 pub(crate) fn push_temp(line: &mut Line, label: &str, celsius: f32, style: Style) {
-    line.push(Ink::Level(heat(label, celsius)), format!("{celsius:.0}"))
+    line.push(Ink::Heat(heat(label, celsius)), format!("{celsius:.0}"))
         .push(Ink::Dim, if style.unicode { "°" } else { "C" });
 }
 
@@ -846,7 +870,7 @@ pub(crate) fn panel_parts(wk: &WorkerRow, w: usize, detail: Detail, style: Style
 }
 
 /// A meter per CPU, btop's grid: numbered down the columns, each with its use and clock. xdis's
-/// own CPUs have green numbers.
+/// own CPUs have bright numbers.
 fn core_grid(h: &HostStats, w: usize, style: Style) -> Vec<Line> {
     let n = h.cpus.len();
     if n == 0 {
@@ -855,7 +879,7 @@ fn core_grid(h: &HostStats, w: usize, style: Style) -> Vec<Line> {
     const METER: usize = 5;
     const GAP: usize = 2;
     let clocks = h.cpu_mhz.len() == n;
-    // " 12 ■■■■■ 45% 5.1"
+    // " 12 ━━━━━ 45% 5.1"
     let cell = 4 + METER + 4 + if clocks { 4 } else { 0 };
     let fit = ((w.saturating_sub(1) + GAP) / (cell + GAP)).clamp(1, 16);
     let rows = n.div_ceil(fit);
@@ -1067,7 +1091,7 @@ mod tests {
         );
         // Each CPU's clock beside its meter.
         assert!(
-            lines.iter().any(|l| l.starts_with("   0 ·····  0% 4.8 ")),
+            lines.iter().any(|l| l.starts_with("   0 ─────  0% 4.8 ")),
             "{text}"
         );
         assert!(
@@ -1128,30 +1152,49 @@ mod tests {
     }
 
     #[test]
-    fn colours_follow_xs_rs() {
+    fn greyscale_with_crimson_bars_and_green_to_red_temperatures() {
         let style = Style {
             palette: Palette::TrueColor,
             unicode: true,
         };
         let lines = render(&snapshot(), 120, 200, style);
-        // The progress bar: crimson on a dark crimson track.
+        // The progress bar: crimson on pip's grey track.
         assert!(lines[1].contains("\x1b[38;2;220;20;60m━"), "{:?}", lines[1]);
-        assert!(lines[1].contains("\x1b[38;2;58;6;20m"), "{:?}", lines[1]);
-        // Times in Unit-01 purple, sizes in amber.
+        assert!(lines[1].contains("\x1b[38;2;58;58;58m"), "{:?}", lines[1]);
+        // Text in shades of grey.
         assert!(
-            lines[0].contains("\x1b[38;2;176;112;255m0:14:32"),
+            lines[0].contains("\x1b[38;2;192;192;192m0:14:32"),
             "{:?}",
             lines[0]
         );
         assert!(
-            lines[2].contains("\x1b[38;2;255;140;0m10.0 MiB"),
+            lines[2].contains("\x1b[38;2;178;178;178m10.0 MiB"),
             "{:?}",
             lines[2]
         );
-        // A full bar turns EVA green.
+        // Nothing else has colour: every 24-bit colour is a grey, crimson, or a temperature.
+        let text = lines.join("\n");
+        let temps: Vec<String> = [71.0f32, 44.0, 52.0]
+            .iter()
+            .zip(["cpu", "nvme0", "dimm"])
+            .map(|(c, l)| {
+                let (r, g, b) = heat_rgb(heat(l, *c));
+                format!("{r};{g};{b}")
+            })
+            .collect();
+        for colour in text.split("\x1b[38;2;").skip(1) {
+            let rgb = colour.split('m').next().unwrap();
+            let v: Vec<&str> = rgb.split(';').collect();
+            assert!(
+                (v[0] == v[1] && v[1] == v[2]) || rgb == "220;20;60" || temps.iter().any(|t| t == rgb),
+                "{rgb} in {text}"
+            );
+        }
+        // A full bar stays crimson.
         let mut line = Line::default();
         push_bar(&mut line, 1.0, 4, style);
         assert_eq!(line.0, vec![(Ink::Done, "━━━━".to_string())]);
+        assert_eq!(Ink::Done.tui(), Ink::Fill.tui());
         // Without colour or Unicode, the glyphs still show the track.
         let mut line = Line::default();
         push_bar(
@@ -1167,16 +1210,29 @@ mod tests {
     }
 
     #[test]
-    fn loads_go_green_to_amber_to_red() {
-        assert_eq!(level_rgb(0), EVA_GREEN);
-        assert_eq!(level_rgb(50), AMBER);
-        assert_eq!(level_rgb(100), CRIMSON);
+    fn temperatures_go_green_to_amber_to_red_and_loads_brighten() {
+        assert_eq!(heat_rgb(0), COOL);
+        assert_eq!(heat_rgb(50), WARM);
+        assert_eq!(heat_rgb(100), HOT);
+        assert_eq!(level_rgb(0), DIM);
+        assert_eq!(level_rgb(100), LIVE);
+        // Meters are thin lines; the history is a braille line.
         let mut line = Line::default();
         push_meter(&mut line, 50, 8, Style::PLAIN);
-        assert_eq!(line.render(Palette::None, 80, true), "■■■■····");
+        assert_eq!(line.render(Palette::None, 80, true), "━━━━────");
+        let style = Style {
+            palette: Palette::TrueColor,
+            unicode: true,
+        };
         let mut line = Line::default();
-        push_sparkline(&mut line, &[0, 50, 100], 5, Style::PLAIN);
-        assert_eq!(line.render(Palette::None, 80, true), "  ▁▅█");
+        push_meter(&mut line, 45, 5, style);
+        assert_eq!(
+            line.0,
+            vec![(Ink::Fill, "━━╸".to_string()), (Ink::Track, "━━".to_string())]
+        );
+        let mut line = Line::default();
+        push_sparkline(&mut line, &[0, 30, 50, 100], 6, Style::PLAIN);
+        assert_eq!(line.render(Palette::None, 80, true), "  ⣀⣀⣤⣿");
     }
 
     #[test]
