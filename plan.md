@@ -723,7 +723,7 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** steps 1–8 are implemented (E9.2 without `--direct` and its measurements), except for the manual host setup (E0.2, E0.3), which
+**Status (2026-12-08):** the full Dekai run (step 10) has started. Steps 1–8 are implemented (E9.2 without `--direct` and its measurements), except for the manual host setup (E0.2, E0.3), which
 waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01), and the parts of step 5 that need a
 second host (listed in the step 5 notes). `scripts/check.sh` passes.
 
@@ -960,6 +960,79 @@ Step 9 notes (2026-12-08, rehearsal of E12.3):
   - Test: `slow_commits_do_not_hold_up_the_run`, where four commits of 3 s each overlap
     (`XDO_TEST_SLOW_COMMIT`). The E6 crash test still passes.
 
+Step 10 notes (2026-12-08, the full Dekai run):
+- The user asked for this czbtoavif run to be done with xdo instead, using all 12 cores of apollo and 8
+  cores in total here:
+
+  ```
+  ./czbtoavif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' --jobs 4 --comics 4
+  ```
+
+  The user started it before the 50-archive E12.3 run (step 9). That run is still waiting for a quiet
+  `tank`, but its rehearsal passed, and both hosts encode the calibration images byte for byte the same.
+- New for this run: `[coordinator] cores = N` and `xdo run --cores N` (`crates/xdo/src/cpus.rs`).
+  - Before it starts anything, the coordinator pins itself to N physical cores (both SMT threads of
+    each). The local worker, the encoders, packing, verification and xs-rs inherit that.
+  - Cores that share an L3 cache are taken together, starting from the last group. On the 7950X,
+    `cores = 8` is the second CCD (CPUs 8-15,24-31), which leaves the CCD with CPU 0 to the desktop.
+  - The local worker's automatic slots follow the pinned CPUs: 16 threads minus two is 14 encoders.
+  - `xd` honours the setting too.
+  - Tests: unit tests for the choice, and `cores_keep_the_encoders_on_that_many_cores`, which reads
+    each encoder's `Cpus_allowed_list`.
+- How czbtoavif's options map to xdo:
+  - `--comics 4` becomes `--open-units 4`: at most 4 archives planned and staged at once.
+  - `--jobs 4` (pages encoded at once) is replaced by what the user asked for: on apollo, the slots it
+    reports (24, all 12 cores); here, the 14 automatic slots inside the 8 pinned cores.
+- The config is `~/.config/xdo/xdo.toml`:
+
+  ```toml
+  [coordinator]
+  xs_rs_path = "/home/sanjee/.local/bin/xs-rs"
+  cores = 8
+
+  [[worker]]
+  name = "local"
+  kind = "local"
+
+  [[worker]]
+  name = "apollo"
+  kind = "ssh"
+  host = "apollo"
+  ```
+- The command runs in the Terminal panel's "xdo Dekai" tab, from `~/Projects/xdo`:
+
+  ```
+  target/release/xdo run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
+      --open-units 4 --accept-mismatch 81a9aa74e72dc743
+  ```
+
+  - `xdo doctor` shows apollo's fingerprint differing only in version strings (dav1d, aom and
+    ImageMagick patch levels). All four calibration images are identical.
+  - The ID includes `xdo.git`. After a rebuild, run `xdo doctor` again for the new ID.
+  - Resume with the same command. The first Ctrl-C drains, and a second aborts.
+  - The ledger is `~/.local/state/xdo/xdo.db`, on the `zpcachyos` pool, not `tank`.
+  - Don't `pacman -Syu` apollo during the run: it would revert the CachyOS libavif (`docs/hosts.md`),
+    and the fingerprint check would then stop apollo mid-run (E8.5).
+- When it started, `tank` was still busy with its scrub (58%, about 23 h left) and another session's
+  xs-rs benchmark.
+- What the first start showed, and what changed because of it:
+  - The scan read each directory and stat'd each archive one at a time. After 12 minutes it had not
+    finished, and every resume rescans. It now uses 16 threads (`walk`, `stat_all`) and finished in
+    a few minutes: 28,858 archives. Test: `the_parallel_scan_finds_what_a_plain_walk_does`.
+  - A Ctrl-C during the scan did nothing until the scan ended, because the signal thread started with
+    the loop. It now starts first, and a Ctrl-C before any work has started exits at once (130).
+    Test: `ctrl_c_during_the_scan_stops_at_once`.
+  - The first (serial) start was killed during its scan, before any work, and the run resumed with
+    the new build.
+- The first minutes of the run:
+  - 251 archives were skipped, because they had already been converted by earlier czbtoavif runs.
+  - Local: 14 of 14 slots busy, every encoder on CPUs 8-15,24-31. Apollo: 18-22 of 24 busy. About
+    800-1,000 pages a minute in total, with `tank` still scrubbing.
+  - The failures so far are bad pages in the source archives, so the originals are kept, as
+    czbtoavif would keep them. Examples: a PNG with a broken signature, a GIF named `.jpg`, and a PNG
+    whose `iCCP` comes before `IHDR`. `xdo status` lists them, and
+    `.xdo/runs/<run>/errors.log` has the encoder's own message.
+
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
    - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
@@ -978,6 +1051,8 @@ Step 9 notes (2026-12-08, rehearsal of E12.3):
 8. *Done, except `--direct` (E9.2).* **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
 9. **E12.3**: real acceptance, then the full Dekai run. The runbook is `docs/acceptance.md`. *Rehearsed,
    not yet passed* (see the step 9 notes).
+10. **The full Dekai run with xdo**, in place of `czbtoavif --in-place … --jobs 4 --comics 4`, with all of
+    apollo and 8 cores here. *Started 2026-12-08* (see the step 10 notes).
 
 Do not start the full-library run until E7.3, E6.3 and E12.3 pass.
 
