@@ -15,6 +15,7 @@ mod stamp;
 mod states;
 mod tasks;
 mod time;
+mod units;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,9 +24,10 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 pub use runs::{OpenedRun, RunRecord, RunSpec, RunSummary};
 pub use stamp::FileStamp;
-pub use states::{ErrorClass, ParseStateError, RunState, SkipReason, TaskState, UnitState};
+pub use states::{ErrorClass, ParseStateError, RunState, SkipReason, TaskState, UnitState, Verdict};
 pub use tasks::{AttemptEnd, Lease, NewTask, NewUnit};
 pub use time::{format_utc_ms, now_ms};
+pub use units::{TaskRecord, UnitEnd, UnitRecord};
 
 /// The newest schema version this build understands.
 pub const SCHEMA_VERSION: i64 = schema::MIGRATIONS.len() as i64;

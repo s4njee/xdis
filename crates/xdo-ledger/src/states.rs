@@ -125,6 +125,15 @@ db_enum!(
     }
 );
 
+db_enum!(
+    /// A cached classification of one input file (E2.1).
+    Verdict, "classify verdict" {
+        Todo => "todo",
+        Done => "done",
+        Empty => "empty",
+    }
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +161,9 @@ mod tests {
         }
         for s in ErrorClass::ALL {
             assert_eq!(s.as_str().parse::<ErrorClass>().unwrap(), *s);
+        }
+        for s in Verdict::ALL {
+            assert_eq!(s.as_str().parse::<Verdict>().unwrap(), *s);
         }
         assert!("Running".parse::<TaskState>().is_err());
     }
@@ -186,6 +198,16 @@ mod tests {
         for s in ErrorClass::ALL {
             set("UPDATE tasks SET error_class = ?1", s.as_str()).unwrap();
         }
+        c.execute(
+            "INSERT INTO classify_cache (job, path, size, mtime_ns, dev, ino, ctime_ns, verdict, checked_at)
+             VALUES ('j', x'2f', 0, 0, 0, 0, 0, 'todo', 0)",
+            [],
+        )
+        .unwrap();
+        for s in Verdict::ALL {
+            set("UPDATE classify_cache SET verdict = ?1", s.as_str()).unwrap();
+        }
+        assert!(set("UPDATE classify_cache SET verdict = ?1", "skipped").is_err());
         assert!(set("UPDATE runs SET state = ?1", "running").is_err());
         assert!(set("UPDATE units SET state = ?1", "done").is_err());
         assert!(set("UPDATE tasks SET state = ?1", "committed").is_err());

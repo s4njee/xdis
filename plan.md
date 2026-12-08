@@ -256,7 +256,8 @@ The story format is: *As the operator, I want …, so that …*. The acceptance 
   `committing` go through E6.3. A test seeds each state and checks the result.
 - **E1.4: Exclusive run lock.** As the operator, I want protection against two runs on one tree.
   *AC:* xdo takes an `flock` on `<input-root>/.xdo/lock` for the whole run, and a second xdo fails with a clear
-  message. If a `czbtoavif` process is running (`/proc` scan), or a `.czbtoavif-work-*` directory changed in the
+  message. If a `czbtoavif` process whose arguments (resolved against its working directory) overlap the input
+  tree is running (`/proc` scan; a process whose arguments cannot be read counts), or a `.czbtoavif-work-*` directory changed in the
   last 10 minutes, xdo refuses to start unless `--ignore-czbtoavif` is given.
 
 ### E2: Comics job, `comics-avif`
@@ -323,7 +324,7 @@ Port the behavior of `czbtoavif.rs`. Where this section and the reference differ
   - `--in-place`: copy the source's permissions to the part, fsync it, recheck that the source is unchanged,
     rename it over the source, and fsync the directory.
   - `--output DIR`: the destination is `DIR/<relative path>` with a `.cbz` extension. Parent directories must be
-    real directories, never symlinks. Publish with `renameat2(RENAME_NOREPLACE)`, falling back to `link` + `unlink`.
+    real directories, never symlinks. Publish with `link` + `unlink`, which never overwrites and works on Linux and macOS alike.
     If the destination exists, the unit is `skipped`.
   - Input and output must not contain each other. Two inputs that map to one destination are an error before any
     work starts.
@@ -389,7 +390,9 @@ Port the behavior of `czbtoavif.rs`. Where this section and the reference differ
 ### E5: Scheduler, leases and retries
 
 - **E5.1: Open-unit window.** As the operator, I want archives to finish in order and staging to stay bounded.
-  *AC:* at most `--open-units` archives (default 4) are planned at once. Tasks are handed out earliest unit first,
+  *AC:* archives are opened (planned and staged) while the encoders could use more work (about two tasks per
+  slot; a unit still being planned counts as four), and never more than `--open-units` (default 16) at once.
+  A fixed window of 4 starved 30 slots: four 50-page books in 12-page chunks make only about 20 tasks. Tasks are handed out earliest unit first,
   so the oldest open archive finishes first. A unit is planned only when its window slot frees. Staging bytes
   are tracked and shown.
 - **E5.2: Leases.** As the operator, I want a lost worker's tasks to go back to the queue at once.
@@ -710,8 +713,26 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** step 1 is implemented, except for the manual host setup (E0.2, E0.3), which waits on the
-installs in `docs/hosts.md` and a pinned xs-rs (XDO-01). `scripts/check.sh` passes.
+**Status (2026-12-08):** steps 1 and 2 are implemented, except for the manual host setup (E0.2, E0.3), which
+waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01). `scripts/check.sh` passes.
+
+Step 2 notes, for whoever continues:
+- `xdo run comics-avif` converts on this machine: `crates/xdo/src/comics.rs` (driver), `crates/xdo-zip` (plan,
+  extract, pack, verify), `crates/xdo-jobs` (`comics::execute_chunk`, cancellable process groups), and the
+  ledger's `units.rs` (settle, reset, requeue, classify cache). E1.4 (run lock, czbtoavif guard) is in
+  `crates/xdo/src/guard.rs`.
+- Checked against czbtoavif on a copy of a 52-page Dekai book: all 52 AVIF members are byte-identical, with the
+  same names, timestamps, attributes and archive comment.
+- A run whose units all commit or skip is `completed`, and its staging is removed; the same command later starts
+  a new run, which the classify cache makes cheap. A run with failed units stays `active`, and rerunning it
+  retries the failed units.
+- Until E6, a unit found in `committing` on restart is judged by whether its part file still exists.
+- Ctrl-C is not handled yet (E7, step 3): a killed run resumes correctly (`a_killed_run_resumes_where_it_stopped`),
+  but encoders already started finish on their own.
+- Retries follow E5.3 in process: transient up to 5 attempts with 2/4/8/16 s backoff, deterministic once more,
+  capability at once.
+- Packing fails an archive whose central directory repeats a name: the zip reader keeps one entry per name, so a
+  raw copy would drop members.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
@@ -719,7 +740,7 @@ installs in `docs/hosts.md` and a pinned xs-rs (XDO-01). `scripts/check.sh` pass
    - `crates/xdo-ledger` (schema v1, typed states, leases, run identity, and a SIGKILL crash test).
    - `xdo run comics-avif`, which records or resumes a run but converts nothing yet.
    - `xdo runs`.
-2. **E2.1–E2.3** and **E2.5–E2.6** with local execution only (`execute` called in process). This replaces
+2. *Done.* **E2.1–E2.3** and **E2.5–E2.6** with local execution only (`execute` called in process). This replaces
    czbtoavif on one host and proves the ZIP port against the reference.
 3. **E3 plus E4.1 (LocalTransport) plus E5**: a real local worker process with leases. **E7** goes in now, not
    later, because every later piece must respect the drain and abort states.

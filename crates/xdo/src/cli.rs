@@ -1,5 +1,5 @@
-//! The `xdo` command line. Commands that exist so far: `run comics-avif` (records or resumes a
-//! run; the conversion itself arrives with E2) and `runs`.
+//! The `xdo` command line. Commands that exist so far: `run comics-avif` (on this machine only,
+//! until the worker and transports arrive) and `runs`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,9 @@ use anyhow::{bail, Context};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use xdo_ledger::{format_utc_ms, Ledger, RunSpec, RunSummary, UnitState};
 
-use crate::config::{Config, ConfigError};
+use crate::comics;
+use crate::config::{Config, ConfigError, Slots, WorkerKind};
+use crate::guard;
 use crate::paths::{is_archive, nested, resolve_target};
 
 /// Exit codes from plan.md E7.1.
@@ -75,6 +77,18 @@ struct ComicsAvifArgs {
     /// Abandon the unfinished run with these settings and start a new one
     #[arg(long)]
     fresh: bool,
+    /// Pages per task
+    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u16).range(1..=256))]
+    chunk_pages: u16,
+    /// Most archives planned and staged at once (fewer are opened when the encoders have enough work)
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=256))]
+    open_units: u16,
+    /// Pages encoded at once on this machine [default: the local worker's slots]
+    #[arg(short = 'j', long, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    jobs: Option<u16>,
+    /// Start even though czbtoavif seems to be running
+    #[arg(long)]
+    ignore_czbtoavif: bool,
 }
 
 pub fn main() -> ExitCode {
@@ -108,7 +122,26 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
     }
 }
 
-fn comics_avif(_config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Result<u8> {
+/// The local worker's slots: its configured count, or the CPU count minus two (at least one).
+fn local_slots(config: &Config) -> usize {
+    let auto = || {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .saturating_sub(2)
+            .max(1)
+    };
+    match config
+        .workers
+        .iter()
+        .find(|w| w.kind == WorkerKind::Local)
+        .map(|w| w.slots)
+    {
+        Some(Slots::Fixed(n)) => n as usize,
+        Some(Slots::Auto) | None => auto(),
+    }
+}
+
+fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Result<u8> {
     let input = args
         .input
         .canonicalize()
@@ -136,9 +169,37 @@ fn comics_avif(_config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Res
         if meta.is_dir() && nested(input_dir, out) {
             bail!("input and output directories must be separate (neither may contain the other)");
         }
+        if !meta.is_dir()
+            && out
+                .join(input.file_name().unwrap_or_default())
+                .with_extension("cbz")
+                == input
+        {
+            bail!("the output would replace the input: {}", input.display());
+        }
+    }
+    let opts = comics::Options {
+        input: input.clone(),
+        output: output.clone(),
+        smaller_only: args.smaller_only,
+        chunk_pages: args.chunk_pages.into(),
+        open_units: args.open_units.into(),
+        slots: args.jobs.map_or_else(|| local_slots(config), usize::from),
+        ignore_czbtoavif: args.ignore_czbtoavif,
+    };
+    let _lock = guard::lock(opts.root())?;
+    if !args.ignore_czbtoavif {
+        let pids = guard::czbtoavif_processes(opts.root());
+        if !pids.is_empty() {
+            bail!(
+                "czbtoavif is working on {} (pid {}); wait for it to finish, or pass --ignore-czbtoavif",
+                opts.root().display(),
+                pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+            );
+        }
     }
     let spec = RunSpec {
-        job: "comics-avif".into(),
+        job: comics::JOB.into(),
         input,
         output,
         options: serde_json::json!({ "smaller_only": args.smaller_only }),
@@ -157,11 +218,21 @@ fn comics_avif(_config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Res
     } else {
         eprintln!("Started run {}.", opened.run.id);
     }
-    eprintln!(
-        "xdo: comics-avif conversion is not implemented yet (plan.md E2). The run is recorded and will \
-         continue from here once it is."
-    );
-    Ok(exit::FAILED)
+    let summary = comics::run(&mut ledger, &opened.run, &opts, std::io::stderr())?;
+    eprintln!("{}", comics::summary_text(&summary));
+    if summary.failed > 0 {
+        eprintln!(
+            "Errors are in {}. Rerun the same command to retry the failed archives.",
+            opts.root()
+                .join(guard::XDO_DIR)
+                .join("runs")
+                .join(&opened.run.id)
+                .join("errors.log")
+                .display()
+        );
+        return Ok(exit::FAILED);
+    }
+    Ok(exit::OK)
 }
 
 fn runs(db: &Path) -> anyhow::Result<u8> {

@@ -42,8 +42,6 @@ impl FileStamp {
         ]
     }
 
-    // Read back by the classify cache (E2.1) and commit intents (E6).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_sql(cols: [i64; 5]) -> Self {
         Self {
             size: cols[0] as u64,

@@ -1,5 +1,7 @@
 //! xdo: distributed, fault-tolerant batch runs. See `plan.md` at the repository root.
 
 pub mod cli;
+pub mod comics;
 pub mod config;
+pub mod guard;
 pub mod paths;

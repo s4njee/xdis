@@ -1,5 +1,9 @@
 //! End-to-end checks of the `xdo` binary for E0.4 and E1.2. Every test points XDO_CONFIG and
 //! XDO_DB at temporary files, so the user's real config and ledger are never touched.
+//!
+//! The library holds one archive that is not a ZIP, so every run ends with a failed unit and stays
+//! active: that is what lets a rerun resume it. (A run whose units all settle cleanly completes,
+//! and the next invocation starts a new one.)
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -15,6 +19,7 @@ impl Env {
         };
         std::fs::write(env.config(), "[[worker]]\nname = \"local\"\nkind = \"local\"\n").unwrap();
         std::fs::create_dir(env.path().join("library")).unwrap();
+        std::fs::write(env.path().join("library/broken.cbz"), "not a zip").unwrap();
         env
     }
     fn path(&self) -> &Path {
