@@ -713,7 +713,7 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** steps 1–3 are implemented, except for the manual host setup (E0.2, E0.3), which
+**Status (2026-12-08):** steps 1–4 are implemented, except for the manual host setup (E0.2, E0.3), which
 waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01). `scripts/check.sh` passes.
 
 Step 2 notes, for whoever continues:
@@ -726,7 +726,6 @@ Step 2 notes, for whoever continues:
 - A run whose units all commit or skip is `completed`, and its staging is removed; the same command later starts
   a new run, which the classify cache makes cheap. A run with failed units stays `active`, and rerunning it
   retries the failed units.
-- Until E6, a unit found in `committing` on restart is judged by whether its part file still exists.
 - Retries follow E5.3 in process: transient up to 5 attempts with 2/4/8/16 s backoff, deterministic once more,
   capability at once.
 - Packing fails an archive whose central directory repeats a name: the zip reader keeps one entry per name, so a
@@ -746,6 +745,16 @@ Step 3 notes:
   that does not exit within 4 s is killed with SIGKILL, which cannot reach encoders it started. The E3.2 test
   with `ssh localhost` waits for step 5.
 
+Step 4 notes:
+- Publishing goes through a `commit_intents` row (`CommitIntent` in the ledger), written in the same transaction
+  that moves the unit to `committing`; settling a unit deletes it. On start, every intent is resolved before
+  anything else (E6.3), in `Driver::recover_commit`.
+- `XDO_TEST_CRASH_AFTER_COMMIT_STEP=N` aborts right after step N of E6.1; `a_crash_at_any_commit_step_is_recovered`
+  covers all six steps, in place and with `--output`.
+- E1.3: leased tasks return to `staged` and `incoming/` is cleared on start (step 2); done chunks are checked
+  against their manifests when their unit is reopened, and damaged ones are encoded again; done chunks the
+  ledger does not know are adopted when their task comes up; staging of settled units is removed.
+
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
    - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
@@ -756,7 +765,7 @@ Step 3 notes:
    czbtoavif on one host and proves the ZIP port against the reference.
 3. *Done.* **E3 plus E4.1 (LocalTransport) plus E5**: a real local worker process with leases. **E7** goes in now, not
    later, because every later piece must respect the drain and abort states.
-4. **E6** (commit intents) and **E1.3** (reconcile), with fault injection.
+4. *Done.* **E6** (commit intents) and **E1.3** (reconcile), with fault injection.
 5. **E4.2–E4.4** (XsRsTransport), after XDO-01 and XDO-02 land in xsyncv4, then **E11** (self-deploy) and
    **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
 6. **E8**: mismatch detection and prompts.

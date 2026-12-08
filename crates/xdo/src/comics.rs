@@ -28,8 +28,8 @@ use signal_hook::iterator::Signals;
 use xdo_jobs::comics::{check_output, Manifest};
 use xdo_jobs::{FailureClass, TaskError};
 use xdo_ledger::{
-    AttemptEnd, ErrorClass, FileStamp, Lease, Ledger, NewTask, NewUnit, RunRecord, RunState, SkipReason,
-    TaskState, UnitEnd, UnitRecord, UnitState, Verdict,
+    AttemptEnd, CommitIntent, ErrorClass, FileStamp, Lease, Ledger, NewTask, NewUnit, RunRecord, RunState,
+    SkipReason, TaskState, UnitEnd, UnitRecord, UnitState, Verdict,
 };
 use xdo_proto::{FromWorker, ToWorker, LOST_AFTER_SECS};
 use xdo_transport::{LocalTransport, TaskDirs, Transport};
@@ -340,7 +340,7 @@ struct PackJob {
 }
 
 enum Packed {
-    Part { size: u64 },
+    Part { size: u64, xxh3: String },
     NotSmaller,
 }
 
@@ -383,7 +383,8 @@ fn pack_unit(job: &PackJob) -> Result<Packed, String> {
         let _ = remove_file(&job.part);
         return Ok(Packed::NotSmaller);
     }
-    Ok(Packed::Part { size })
+    let (_, xxh3) = xdo_zip::hash_file(&job.part).map_err(|e| format!("hash {}: {e}", job.part.display()))?;
+    Ok(Packed::Part { size, xxh3 })
 }
 
 fn read_manifest(dir: &Path) -> Result<Manifest, String> {
@@ -636,6 +637,12 @@ impl<W: Write> Driver<'_, W> {
     fn reconcile(&mut self, candidates: &[Candidate]) -> anyhow::Result<()> {
         let by_path: HashMap<&Path, &Candidate> = candidates.iter().map(|c| (c.path.as_path(), c)).collect();
         let units = self.ledger.units(&self.layout.run_id)?;
+        let mut intents: HashMap<i64, CommitIntent> = self
+            .ledger
+            .intents(&self.layout.run_id)?
+            .into_iter()
+            .map(|i| (i.unit_id, i))
+            .collect();
         self.summary.units = units
             .iter()
             .filter(|u| by_path.contains_key(u.path.as_path()))
@@ -651,31 +658,26 @@ impl<W: Write> Driver<'_, W> {
             };
             let dst = candidate.dst.clone();
             let mut state = unit.state;
-            if state == UnitState::Committing {
-                // Until E6's commit intents: the part's presence says whether the rename happened.
-                let publish_to = dst.clone().unwrap_or_else(|| unit.path.clone());
-                let part = self.layout.part(unit.id, &publish_to);
-                if part.exists() {
-                    remove_file(&part)?;
-                    state = UnitState::Encoding;
-                } else {
-                    let after = current_stamp(&publish_to).map_or(0, |s| s.size);
-                    let end = UnitEnd::Committed {
-                        bytes_before: unit.stamp.size,
-                        bytes_after: after,
-                    };
-                    self.ledger.settle_unit(unit.id, &end)?;
-                    remove_dir(&self.layout.unit_dir(unit.id))?;
-                    self.summary.already_settled += 1;
-                    continue;
+            if let Some(intent) = intents.remove(&unit.id) {
+                match self.recover_commit(&intent, &unit.path)? {
+                    Some(end) => {
+                        self.settle(unit.id, &unit.path, end)?;
+                        remove_dir(&self.layout.unit_dir(unit.id))?;
+                        continue;
+                    }
+                    None => state = UnitState::Encoding,
                 }
             }
             match state {
                 UnitState::Committed | UnitState::Skipped => {
                     self.summary.already_settled += 1;
+                    // Staging left by a crash between settling and cleaning up (E6.2).
+                    remove_dir(&self.layout.unit_dir(unit.id))?;
                     continue;
                 }
-                UnitState::Finalizing => {
+                // `committing` without an intent cannot happen (both are written in one
+                // transaction); treat it like `finalizing`.
+                UnitState::Finalizing | UnitState::Committing => {
                     let publish_to = dst.clone().unwrap_or_else(|| unit.path.clone());
                     remove_file(&self.layout.part(unit.id, &publish_to))?;
                     state = UnitState::Encoding;
@@ -988,8 +990,19 @@ impl<W: Write> Driver<'_, W> {
             unit.chunks.push(chunk);
             unit.task_ids.push(task.id);
             unit.failures.push(task.failures);
+            // A chunk recorded as done must still be in staging, intact (E1.3).
+            let redo = task.state == TaskState::Done
+                && check_output(
+                    &self.layout.done(task.unit_id, task.idx),
+                    unit.chunks.last().expect("pushed"),
+                )
+                .is_err();
+            if redo {
+                self.ledger.redo_task(task.id)?;
+                remove_dir(&self.layout.done(task.unit_id, task.idx))?;
+            }
             match task.state {
-                TaskState::Done => {}
+                TaskState::Done if !redo => {}
                 TaskState::Failed => {
                     let error = task.last_error.clone().unwrap_or_else(|| "a task failed".into());
                     unit.failed.get_or_insert(error);
@@ -1370,9 +1383,9 @@ impl<W: Write> Driver<'_, W> {
                 UnitEnd::Failed(e)
             }
             Ok(Packed::NotSmaller) => UnitEnd::Skipped(SkipReason::NotSmaller),
-            Ok(Packed::Part { size }) => {
+            Ok(Packed::Part { size, xxh3 }) => {
                 let part = self.layout.part(id, unit.publish_to());
-                match self.publish(&unit, &part, size) {
+                match self.publish(&unit, &part, size, xxh3) {
                     Ok(end) => end,
                     Err(e) => {
                         let _ = remove_file(&part);
@@ -1382,71 +1395,80 @@ impl<W: Write> Driver<'_, W> {
                 }
             }
         };
+        let committed = matches!(end, UnitEnd::Committed { .. });
+        self.settle(id, &path, end)?;
+        if committed {
+            crash_point(6);
+        }
         remove_dir(&self.layout.unit_dir(id))?;
-        self.settle(id, &path, end)
+        Ok(())
     }
 
-    /// E2.6: replaces the source, or links the part to its output path without overwriting.
-    fn publish(&mut self, unit: &OpenUnit, part: &Path, size: u64) -> Result<UnitEnd, String> {
-        let src = &unit.record.path;
-        let before = unit.record.stamp.size;
-        let committed = UnitEnd::Committed {
-            bytes_before: before,
-            bytes_after: size,
-        };
-        let ledger_err = |e: xdo_ledger::Error| e.to_string();
-        match &unit.dst {
-            None => {
-                let src_meta = src
-                    .symlink_metadata()
-                    .map_err(|e| format!("read input metadata: {e}"))?;
-                let file = File::options()
-                    .write(true)
-                    .open(part)
-                    .map_err(|e| format!("open part: {e}"))?;
-                file.set_permissions(src_meta.permissions())
-                    .map_err(|e| format!("preserve source permissions: {e}"))?;
-                file.sync_all()
-                    .map_err(|e| format!("sync replacement archive: {e}"))?;
-                if current_stamp(src) != Some(unit.record.stamp) {
-                    return Err(
-                        "source archive changed while it was being processed. Original retained.".into(),
-                    );
-                }
-                self.ledger
-                    .set_unit_state(unit.record.id, UnitState::Committing)
-                    .map_err(ledger_err)?;
-                fs::rename(part, src)
-                    .map_err(|e| format!("atomically replace source (original retained): {e}"))?;
-                let folder = src.parent().unwrap_or(Path::new("/"));
-                sync_dir(folder)
-                    .map_err(|e| format!("replacement was published, but directory sync failed: {e}"))?;
-                Ok(committed)
-            }
-            Some(dst) => {
-                if current_stamp(src) != Some(unit.record.stamp) {
-                    return Err("source archive changed while it was being processed".into());
-                }
-                self.ledger
-                    .set_unit_state(unit.record.id, UnitState::Committing)
-                    .map_err(ledger_err)?;
-                match fs::hard_link(part, dst) {
-                    Ok(()) => {
-                        let _ = remove_file(part);
-                        let folder = dst.parent().unwrap_or(Path::new("/"));
-                        sync_dir(folder).map_err(|e| format!("output was published, but directory sync failed: {e}"))?;
-                        Ok(committed)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        let _ = remove_file(part);
-                        Ok(UnitEnd::Skipped(SkipReason::Exists))
-                    }
-                    Err(e) => Err(format!(
-                        "publish without overwriting any file (the output folder must support hard links): {e}"
-                    )),
-                }
-            }
+    /// E6.1 steps 1 and 2: makes the part durable (with the source's permissions, in place) and
+    /// records the commit intent, then commits.
+    fn publish(&mut self, unit: &OpenUnit, part: &Path, size: u64, xxh3: String) -> Result<UnitEnd, String> {
+        let file = File::options()
+            .write(true)
+            .open(part)
+            .map_err(|e| format!("open part: {e}"))?;
+        if unit.dst.is_none() {
+            let src_meta = unit
+                .record
+                .path
+                .symlink_metadata()
+                .map_err(|e| format!("read input metadata: {e}"))?;
+            file.set_permissions(src_meta.permissions())
+                .map_err(|e| format!("preserve source permissions: {e}"))?;
         }
+        file.sync_all()
+            .map_err(|e| format!("sync the new archive: {e}"))?;
+        crash_point(1);
+        let intent = CommitIntent {
+            unit_id: unit.record.id,
+            part: part.to_path_buf(),
+            part_size: size,
+            part_xxh3: xxh3,
+            src_stamp: unit.record.stamp,
+            dst: unit.publish_to().to_path_buf(),
+        };
+        self.ledger.record_intent(&intent).map_err(|e| e.to_string())?;
+        crash_point(2);
+        commit(&intent, &unit.record.path, unit.dst.is_none())
+    }
+
+    /// E6.3: finishes or undoes a commit that was cut short. Returns the unit's end, or `None`
+    /// when the unit must be packed again.
+    fn recover_commit(&mut self, intent: &CommitIntent, src: &Path) -> anyhow::Result<Option<UnitEnd>> {
+        let in_place = self.opts.output.is_none();
+        let matches = |path: &Path| {
+            path.symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == intent.part_size)
+                && xdo_zip::hash_file(path).is_ok_and(|(_, h)| h == intent.part_xxh3)
+        };
+        if matches(&intent.dst) {
+            if intent.part != intent.dst {
+                remove_file(&intent.part)?;
+            }
+            return Ok(Some(UnitEnd::Committed {
+                bytes_before: intent.src_stamp.size,
+                bytes_after: intent.part_size,
+            }));
+        }
+        if current_stamp(src) == Some(intent.src_stamp) {
+            if matches(&intent.part) {
+                return Ok(Some(commit(intent, src, in_place).unwrap_or_else(|e| {
+                    self.log_error(src, &e);
+                    UnitEnd::Failed(e)
+                })));
+            }
+            remove_file(&intent.part)?;
+            self.ledger.drop_intent(intent.unit_id)?;
+            return Ok(None);
+        }
+        remove_file(&intent.part)?;
+        let e = "source changed during commit. The source was left as it is.".to_string();
+        self.log_error(src, &e);
+        Ok(Some(UnitEnd::Failed(e)))
     }
 
     fn settle(&mut self, id: i64, path: &Path, end: UnitEnd) -> anyhow::Result<()> {
@@ -1530,6 +1552,55 @@ fn done_with(manifest: &Manifest) -> AttemptEnd {
         manifest_json: Some(serde_json::to_string(manifest).expect("Manifest serializes")),
         fingerprint_id: None,
     }
+}
+
+/// Test hook for E6.3: `XDO_TEST_CRASH_AFTER_COMMIT_STEP=N` aborts the process right after step N
+/// of E6.1, as a power cut would. Only tests set it.
+fn crash_point(step: u32) {
+    if std::env::var("XDO_TEST_CRASH_AFTER_COMMIT_STEP").is_ok_and(|v| v == step.to_string()) {
+        std::process::abort();
+    }
+}
+
+/// E6.1 steps 3 to 5, after the intent is recorded: recheck the source, rename (in place) or link
+/// without overwriting (to an output path), and sync the directory. The caller settles the unit,
+/// which deletes the intent (step 6).
+fn commit(intent: &CommitIntent, src: &Path, in_place: bool) -> Result<UnitEnd, String> {
+    if current_stamp(src) != Some(intent.src_stamp) {
+        let _ = remove_file(&intent.part);
+        return Err("source archive changed while it was being processed. Original retained.".into());
+    }
+    crash_point(3);
+    let committed = UnitEnd::Committed {
+        bytes_before: intent.src_stamp.size,
+        bytes_after: intent.part_size,
+    };
+    let end = if in_place {
+        fs::rename(&intent.part, &intent.dst)
+            .map_err(|e| format!("atomically replace source (original retained): {e}"))?;
+        committed
+    } else {
+        match fs::hard_link(&intent.part, &intent.dst) {
+            Ok(()) => {
+                let _ = remove_file(&intent.part);
+                committed
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = remove_file(&intent.part);
+                return Ok(UnitEnd::Skipped(SkipReason::Exists));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "publish without overwriting any file (the output folder must support hard links): {e}"
+                ))
+            }
+        }
+    };
+    crash_point(4);
+    let folder = intent.dst.parent().unwrap_or(Path::new("/"));
+    sync_dir(folder).map_err(|e| format!("the archive was published, but syncing its folder failed: {e}"))?;
+    crash_point(5);
+    Ok(end)
 }
 
 fn take_in_flight(in_flight: &mut HashMap<i64, InFlight>, task_id: i64, epoch: i64) -> Option<InFlight> {

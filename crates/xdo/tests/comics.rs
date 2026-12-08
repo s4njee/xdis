@@ -695,3 +695,166 @@ fn random_interrupts_always_resume() {
         );
     }
 }
+
+/// E6.3: a crash after each step of the commit (E6.1) is resolved by the next run, in place and
+/// into an output folder: the archive ends up converted exactly once, and nothing is left over.
+#[test]
+fn a_crash_at_any_commit_step_is_recovered() {
+    for output in [false, true] {
+        for step in 1..=6 {
+            let env = Env::new();
+            book(&env.lib().join("Book 0.cbz"), 3);
+            let original = std::fs::read(env.lib().join("Book 0.cbz")).unwrap();
+            let mode: &[&str] = if output {
+                &["--output", "out"]
+            } else {
+                &["--in-place"]
+            };
+            let args: Vec<&str> = ["run", "comics-avif", "library"]
+                .iter()
+                .chain(mode)
+                .copied()
+                .collect();
+            let step_s = step.to_string();
+            let crashed = env.xdo(&args, &[("XDO_TEST_CRASH_AFTER_COMMIT_STEP", &step_s)]);
+            assert_eq!(
+                crashed.status.code(),
+                None,
+                "step {step}: the crash hook did not fire: {}",
+                stderr(&crashed)
+            );
+            env.wait_for_no_processes(5);
+
+            let out = env.xdo(&args, &[]);
+            let what = format!("output={output} step {step}");
+            assert_eq!(out.status.code(), Some(0), "{what}: {}", stderr(&out));
+            assert!(
+                stderr(&out).contains("1 converted") || stderr(&out).contains("1 finished earlier"),
+                "{what}: {}",
+                stderr(&out)
+            );
+            let result = if output {
+                env.path().join("out/Book 0.cbz")
+            } else {
+                env.lib().join("Book 0.cbz")
+            };
+            let names: Vec<String> = members(&result).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(
+                names,
+                [
+                    "ch/",
+                    "ch/001.avif",
+                    "ch/002.avif",
+                    "ch/003.avif",
+                    "ComicInfo.xml",
+                    "cover.avif"
+                ],
+                "{what}"
+            );
+            if output {
+                assert_eq!(
+                    std::fs::read(env.lib().join("Book 0.cbz")).unwrap(),
+                    original,
+                    "{what}"
+                );
+                assert!(leftovers(&env.path().join("out")).is_empty(), "{what}");
+            }
+            assert!(leftovers(&env.lib()).is_empty(), "{what}");
+            assert_eq!(run_dir_count(&env), 0, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_source_changed_during_a_commit_is_left_alone() {
+    let env = Env::new();
+    let path = env.lib().join("Book 0.cbz");
+    book(&path, 2);
+    let crashed = env.xdo(
+        &["run", "comics-avif", "library", "--in-place"],
+        &[("XDO_TEST_CRASH_AFTER_COMMIT_STEP", "2")],
+    );
+    assert_eq!(crashed.status.code(), None);
+    // Someone replaces the archive before the next run.
+    book(&path, 4);
+    let replaced = std::fs::read(&path).unwrap();
+    let out = env.xdo(&["run", "comics-avif", "library", "--in-place"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("source changed during commit"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), replaced);
+    assert!(leftovers(&env.lib()).is_empty());
+    // The failed unit is retried on the next run, from the new source.
+    let again = env.xdo(&["run", "comics-avif", "library", "--in-place"], &[]);
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    let avifs = members(&path)
+        .into_iter()
+        .filter(|(n, _)| n.ends_with(".avif"))
+        .count();
+    assert_eq!(avifs, 5);
+}
+
+/// E1.3: a finished chunk whose files were damaged in staging is encoded again, not packed.
+#[test]
+fn a_damaged_done_chunk_is_encoded_again() {
+    let env = Env::new();
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 6);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let child = env.start(&args, &[SLOW[0], ("XDO_FAKE_LOG", log_s)]);
+    while encodes(&log) < 6 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    signal(&child, 1, 0);
+    let (code, err, _) = finish(child);
+    assert_eq!(code, Some(130), "{err}");
+    // Damage one page of every done chunk still in staging.
+    let mut damaged = 0;
+    for run in std::fs::read_dir(env.lib().join(".xdo/runs")).unwrap().flatten() {
+        for unit in std::fs::read_dir(run.path().join("units")).unwrap().flatten() {
+            for done in std::fs::read_dir(unit.path().join("done"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let avif = std::fs::read_dir(done.path())
+                    .unwrap()
+                    .flatten()
+                    .find(|f| f.file_name().to_string_lossy().ends_with(".avif"))
+                    .unwrap();
+                std::fs::write(avif.path(), b"bit rot").unwrap();
+                damaged += 1;
+            }
+        }
+    }
+    assert!(damaged > 0, "the drain left no finished chunk to damage");
+    let before = encodes(&log);
+    let out = env.xdo(
+        &["run", "comics-avif", "library", "--in-place"],
+        &[("XDO_FAKE_LOG", log_s)],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_all_converted(&env, 3, 6);
+    for i in 0..3 {
+        for (name, data) in members(&env.lib().join(format!("Book {i}.cbz"))) {
+            assert_ne!(data, b"bit rot", "{name} was packed from a damaged chunk");
+        }
+    }
+    assert!(
+        encodes(&log) >= before + 2 * damaged.min(1),
+        "damaged chunks were not encoded again"
+    );
+}

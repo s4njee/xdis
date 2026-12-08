@@ -139,6 +139,8 @@ impl Ledger {
         self.write(|tx| {
             let now = now_ms();
             requeue_where(tx, "t.unit_id = ?1", params![unit_id], "unit settled", now)?;
+            // A settled unit has no commit in progress (E6.1 step 6 deletes it in this transaction).
+            tx.execute("DELETE FROM commit_intents WHERE unit_id = ?1", [unit_id])?;
             let (state, reason, error, before, after) = match end {
                 UnitEnd::Committed { bytes_before, bytes_after } => {
                     (UnitState::Committed, None, None, Some(*bytes_before as i64), Some(*bytes_after as i64))
@@ -161,6 +163,7 @@ impl Ledger {
         self.write(|tx| {
             let [size, mtime, dev, ino, ctime] = stamp.to_sql();
             tx.execute("DELETE FROM tasks WHERE unit_id = ?1", [unit_id])?;
+            tx.execute("DELETE FROM commit_intents WHERE unit_id = ?1", [unit_id])?;
             tx.execute(
                 "UPDATE units SET state = 'pending', skip_reason = NULL, error = NULL, bytes_before = NULL,
                    bytes_after = NULL, size = ?1, mtime_ns = ?2, dev = ?3, ino = ?4, ctime_ns = ?5, updated_at = ?6
@@ -168,6 +171,18 @@ impl Ledger {
                 params![size, mtime, dev, ino, ctime, now_ms(), unit_id],
             )?;
             Ok(())
+        })
+    }
+
+    /// Returns a `done` task to `staged`, because its output is missing or does not match its
+    /// manifest (E1.3). Returns false if the task was not `done`.
+    pub fn redo_task(&mut self, task_id: i64) -> Result<bool> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE tasks SET state = 'staged', manifest_json = NULL, updated_at = ?1
+                 WHERE id = ?2 AND state = 'done'",
+                params![now_ms(), task_id],
+            )? == 1)
         })
     }
 
