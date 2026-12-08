@@ -129,6 +129,69 @@ pub struct HostStats {
     pub disk_read: u64,
     pub disk_write: u64,
     pub uptime_secs: u64,
+    /// Temperatures by sensor: the CPU, its dies, the GPU, NVMe drives, memory, NICs, hard disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temps: Vec<Temp>,
+    /// The clock of each logical CPU, in MHz, by CPU number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_mhz: Vec<u16>,
+    /// Pressure stall: the percent of the last 10 s in which some task waited for CPU, memory or
+    /// I/O.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psi: Option<[f32; 3]>,
+    /// Runnable tasks, and all tasks.
+    #[serde(default)]
+    pub procs_running: u32,
+    #[serde(default)]
+    pub procs_total: u32,
+    /// Page cache and buffers, and the ZFS ARC, in bytes.
+    #[serde(default)]
+    pub mem_cached: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zfs_arc: Option<u64>,
+    /// The busiest network interface now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_net: Option<NetLink>,
+    /// The busiest disk now, and how many disks there are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_disk: Option<DiskBusy>,
+    #[serde(default)]
+    pub disks: u32,
+}
+
+/// A temperature sensor: `cpu`, `ccd1`, `gpu`, `nvme0`, `dimm`, `enp20s0`, `hdd`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Temp {
+    pub label: String,
+    pub celsius: f32,
+    /// Sensors this one stands for, when it is the hottest of several (memory, hard disks).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub count: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetLink {
+    pub name: String,
+    /// The link speed in Mb/s, when the interface reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbps: Option<u32>,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskBusy {
+    pub name: String,
+    /// Percent of the time the disk had I/O in flight.
+    pub busy: u8,
 }
 
 #[derive(Debug, Serialize)]

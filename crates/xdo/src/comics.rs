@@ -987,11 +987,13 @@ pub fn run(
             let mut count = 0;
             for _ in signals.forever() {
                 let Some(tx) = interrupts.lock().ok().and_then(|t| t.clone()) else {
+                    crate::tui::restore_terminal();
                     eprintln!("Interrupted before any work started. Rerun the same command to resume.");
                     std::process::exit(130);
                 };
                 count += 1;
                 if count >= 3 {
+                    crate::tui::restore_terminal();
                     eprintln!("Interrupted. Rerun the same command to resume.");
                     std::process::exit(130);
                 }

@@ -13,6 +13,7 @@ pub mod job;
 pub mod paths;
 pub mod remote;
 pub mod session;
+pub mod tui;
 pub mod view;
 pub mod worker;
 pub mod xd;

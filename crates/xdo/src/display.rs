@@ -1,5 +1,6 @@
-//! What the coordinator shows (plan.md E10.1, E10.2): log lines, a live status block below them
-//! when stderr is a terminal, a summary line every 10 s when it is not, and the run log.
+//! What the coordinator shows (plan.md E10.1, E10.2): a full-screen view when stderr is a
+//! terminal ([`crate::tui`]), or log lines with a live status block below them, a summary line
+//! every 10 s when it is not, and the run log.
 //!
 //! [`Display`] is the coordinator's only writer. Log lines go through its `Write` impl; the status
 //! block is redrawn in place (no alternate screen) from a [`Snapshot`] the driver builds, at most
@@ -184,6 +185,8 @@ impl Meter {
 /// How the status is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    /// Full screen, on black, in the alternate screen ([`crate::tui`]).
+    Tui,
     /// Redrawn in place below the log lines.
     Live,
     /// A summary line every `every`.
@@ -193,8 +196,9 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Live when stderr is a terminal; `XDO_DISPLAY=live` or `XDO_DISPLAY=lines` decides instead,
-    /// and `XDO_STATUS_INTERVAL` (seconds) sets how often a summary line is printed.
+    /// Full screen when stderr is a terminal (`xd`, whose commands' output must stay readable:
+    /// live); `XDO_DISPLAY=tui`, `live` or `lines` decides instead, and `XDO_STATUS_INTERVAL`
+    /// (seconds) sets how often a summary line is printed.
     pub fn from_env(quiet: bool) -> Mode {
         let every = std::env::var("XDO_STATUS_INTERVAL")
             .ok()
@@ -202,8 +206,10 @@ impl Mode {
             .filter(|s| s.is_finite() && *s > 0.0)
             .map_or(SUMMARY_EVERY, Duration::from_secs_f64);
         match std::env::var("XDO_DISPLAY").as_deref() {
+            Ok("tui") => Mode::Tui,
             Ok("live") => Mode::Live,
             Ok("lines") => Mode::Lines { every },
+            _ if io::stderr().is_terminal() && !quiet => Mode::Tui,
             _ if io::stderr().is_terminal() => Mode::Live,
             _ if quiet => Mode::Off,
             _ => Mode::Lines { every },
@@ -227,6 +233,8 @@ pub struct Display<W: Write> {
     style: crate::view::Style,
     /// Columns and rows, when not the terminal's (tests).
     size: Option<(usize, usize)>,
+    /// The full-screen view, in [`Mode::Tui`].
+    tui: Option<crate::tui::Tui>,
 }
 
 impl<W: Write> Display<W> {
@@ -241,13 +249,23 @@ impl<W: Write> Display<W> {
             log: None,
             verbose: false,
             quiet: false,
-            style: if mode == Mode::Live {
+            style: if matches!(mode, Mode::Live | Mode::Tui) {
                 crate::view::Style::detect()
             } else {
                 crate::view::Style::PLAIN
             },
             size: None,
+            tui: (mode == Mode::Tui).then(|| crate::tui::Tui::new(true)),
         }
+    }
+
+    /// A display for tests: full screen, into `out`, without touching the process's terminal.
+    #[cfg(test)]
+    fn test_tui(out: W) -> Self {
+        let mut d = Display::new(out, Mode::Lines { every: Duration::MAX });
+        d.mode = Mode::Tui;
+        d.tui = Some(crate::tui::Tui::new(false));
+        d
     }
 
     /// Draws in `style` at `size` (columns, rows) instead of what the terminal says.
@@ -311,7 +329,7 @@ impl<W: Write> Display<W> {
     /// True when [`Display::status`] would show something now: build the snapshot only then.
     pub fn due(&self, now: Instant) -> bool {
         match self.mode {
-            Mode::Live => {
+            Mode::Live | Mode::Tui => {
                 !self.mid_line
                     && self
                         .last_draw
@@ -329,6 +347,16 @@ impl<W: Write> Display<W> {
             return;
         }
         match self.mode {
+            Mode::Tui => {
+                let (columns, rows) = self.size.unwrap_or_else(terminal_size);
+                if let Some(tui) = &mut self.tui {
+                    if let Ok(bytes) = tui.draw(snapshot, columns, rows, self.style) {
+                        let _ = self.out.write_all(&bytes);
+                        let _ = self.out.flush();
+                    }
+                }
+                self.last_draw = Some(now);
+            }
             Mode::Live => {
                 let (columns, rows) = self.size.unwrap_or_else(terminal_size);
                 // One synchronized update, so the block never flickers (xs-rs does the same).
@@ -372,9 +400,27 @@ impl<W: Write> Write for Display<W> {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.erase();
-        self.out.write_all(buf)?;
-        self.mid_line = !buf.ends_with(b"\n");
+        let ends = buf.ends_with(b"\n");
+        if let Some(tui) = &mut self.tui {
+            // Lines go to the log box. A question steps out of the full screen to be answered.
+            tui.record(&String::from_utf8_lossy(buf));
+            if !tui.on_screen() {
+                self.out.write_all(buf)?;
+                if ends && self.mid_line {
+                    // The answer is in: back to the full screen at once.
+                    self.last_draw = None;
+                }
+            } else if !ends {
+                let leave = tui.leave(crate::tui::REPLAY_QUESTION);
+                self.out.write_all(leave.as_bytes())?;
+                self.out.write_all(tui.partial().as_bytes())?;
+                self.out.flush()?;
+            }
+        } else {
+            self.erase();
+            self.out.write_all(buf)?;
+        }
+        self.mid_line = !ends;
         if let Some(log) = &mut self.log {
             log.write(buf);
         }
@@ -388,6 +434,9 @@ impl<W: Write> Write for Display<W> {
 
 impl<W: Write> Drop for Display<W> {
     fn drop(&mut self) {
+        if let Some(tui) = &mut self.tui {
+            let _ = self.out.write_all(tui.leave(crate::tui::REPLAY_END).as_bytes());
+        }
         self.erase();
         let _ = self.out.flush();
     }
@@ -528,6 +577,40 @@ mod tests {
         assert!(!d.due(Instant::now()));
         writeln!(d).unwrap();
         assert!(d.due(Instant::now()));
+    }
+
+    #[test]
+    fn full_screen_keeps_lines_in_its_log_and_steps_out_for_a_question() {
+        let mut d = Display::test_tui(Vec::new());
+        d.set_look(crate::view::Style::PLAIN, Some((120, 40)));
+        writeln!(d, "before the screen").unwrap();
+        d.status(&snapshot());
+        writeln!(d, "converted a book").unwrap();
+        let out = String::from_utf8(d.out.clone()).unwrap();
+        assert!(
+            out.starts_with("before the screen\n\x1b[?2026h\x1b[?1049h"),
+            "{out:?}"
+        );
+        assert!(!out.contains("converted a book"), "{out:?}");
+        // A question: out of the alternate screen, the last lines, the question.
+        d.out.clear();
+        write!(d, "answer? ").unwrap();
+        let out = String::from_utf8(d.out.clone()).unwrap();
+        assert!(out.starts_with("\x1b[0m\x1b[?25h\x1b[?1049l"), "{out:?}");
+        assert!(
+            out.ends_with("before the screen\nconverted a book\nanswer? "),
+            "{out:?}"
+        );
+        assert!(!d.due(Instant::now()));
+        writeln!(d, "a").unwrap();
+        assert!(d.due(Instant::now()));
+        d.status(&snapshot());
+        assert!(String::from_utf8(d.out.clone()).unwrap().contains("\x1b[?1049h"));
+        // The end replays the log on the normal screen.
+        d.out.clear();
+        let Display { tui, .. } = &mut d;
+        let end = tui.as_mut().unwrap().leave(crate::tui::REPLAY_END);
+        assert!(end.ends_with("converted a book\nanswer? a\n"), "{end:?}");
     }
 
     #[test]

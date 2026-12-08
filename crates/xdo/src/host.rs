@@ -1,5 +1,5 @@
-//! What a worker's machine is doing, for the live view: per-CPU use, clock, temperature, load,
-//! memory, network and disk rates, from `/proc` and `/sys` (Linux). Elsewhere (macOS) there is
+//! What a worker's machine is doing, for the live view: per-CPU use and clock, temperatures,
+//! load and pressure stall, memory, network and disk rates, from `/proc` and `/sys` (Linux). Elsewhere (macOS) there is
 //! nothing to read and the worker sends no samples.
 
 use std::collections::HashMap;
@@ -7,15 +7,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use xdo_proto::HostStats;
+use xdo_proto::{DiskBusy, HostStats, NetLink, Temp};
 
 /// Counters read last time, to turn into rates and percentages.
 #[derive(Debug, Default, Clone)]
 struct Counters {
     /// (busy, total) jiffies of each CPU.
     cpus: Vec<(u64, u64)>,
-    net: (u64, u64),
-    disk: (u64, u64),
+    /// Received and sent bytes of each real interface.
+    net: HashMap<String, (u64, u64)>,
+    /// Bytes read and written, and milliseconds with I/O in flight, of each whole disk.
+    disks: HashMap<String, (u64, u64, u64)>,
 }
 
 pub struct HostSampler {
@@ -51,11 +53,11 @@ impl HostSampler {
             cpus: cpu_counters(&stat),
             net: self
                 .read("proc/net/dev")
-                .map(|t| net_bytes(&t))
+                .map(|t| net_counters(&t))
                 .unwrap_or_default(),
-            disk: self
+            disks: self
                 .read("proc/diskstats")
-                .map(|t| disk_bytes(&t, |name| self.is_whole_disk(name)))
+                .map(|t| disk_counters(&t, |name| self.is_whole_disk(name)))
                 .unwrap_or_default(),
         };
         let (secs, previous) = match &self.last {
@@ -82,24 +84,102 @@ impl HostSampler {
             })
             .collect();
         let mem = self.read("proc/meminfo").map(|t| meminfo(&t)).unwrap_or_default();
+        let field = |k: &str| mem.get(k).copied().unwrap_or(0);
+
+        // Network: the total, and the busiest interface.
+        let (mut net_rx, mut net_tx) = (0, 0);
+        let mut top_net: Option<NetLink> = None;
+        for (name, &(rx, tx)) in &counters.net {
+            let (rx0, tx0) = previous.net.get(name).copied().unwrap_or((rx, tx));
+            let (rx, tx) = (rate(rx, rx0), rate(tx, tx0));
+            net_rx += rx;
+            net_tx += tx;
+            if top_net.as_ref().is_none_or(|t| rx + tx > t.rx + t.tx) {
+                top_net = Some(NetLink {
+                    name: name.clone(),
+                    mbps: self
+                        .read(&format!("sys/class/net/{name}/speed"))
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .filter(|v| *v > 0)
+                        .map(|v| v as u32),
+                    rx,
+                    tx,
+                });
+            }
+        }
+        // Disks: the total, and the busiest one.
+        let (mut disk_read, mut disk_write) = (0, 0);
+        let mut top_disk: Option<DiskBusy> = None;
+        for (name, &(r, w, ticks)) in &counters.disks {
+            let (r0, w0, t0) = previous.disks.get(name).copied().unwrap_or((r, w, ticks));
+            disk_read += rate(r, r0);
+            disk_write += rate(w, w0);
+            let busy = if secs > 0.0 {
+                (ticks.saturating_sub(t0) as f64 / (secs * 10.0)).min(100.0) as u8
+            } else {
+                0
+            };
+            if top_disk.as_ref().is_none_or(|t| busy > t.busy) {
+                top_disk = Some(DiskBusy {
+                    name: name.clone(),
+                    busy,
+                });
+            }
+        }
+        let temps = self.temperatures();
+        let cpuinfo = self.read("proc/cpuinfo").unwrap_or_default();
+        let loadavg_text = self.read("proc/loadavg").unwrap_or_default();
+        let (procs_running, procs_total) = loadavg_text
+            .split_whitespace()
+            .nth(3)
+            .and_then(|p| p.split_once('/'))
+            .and_then(|(r, t)| Some((r.parse().ok()?, t.parse().ok()?)))
+            .unwrap_or((0, 0));
+        let pressure = |what: &str| -> Option<f32> {
+            self.read(&format!("proc/pressure/{what}"))?
+                .lines()
+                .find(|l| l.starts_with("some"))?
+                .split_whitespace()
+                .find_map(|f| f.strip_prefix("avg10="))?
+                .parse()
+                .ok()
+        };
         let stats = HostStats {
             cpus,
             allowed: self.allowed.clone(),
-            mhz: self.read("proc/cpuinfo").and_then(|t| average_mhz(&t)),
-            temp_c: self.temperature(),
-            load: self.read("proc/loadavg").map(|t| loadavg(&t)).unwrap_or_default(),
-            mem_total: mem.get("MemTotal").copied().unwrap_or(0),
-            mem_available: mem.get("MemAvailable").copied().unwrap_or(0),
-            swap_total: mem.get("SwapTotal").copied().unwrap_or(0),
-            swap_free: mem.get("SwapFree").copied().unwrap_or(0),
-            net_rx: rate(counters.net.0, previous.net.0),
-            net_tx: rate(counters.net.1, previous.net.1),
-            disk_read: rate(counters.disk.0, previous.disk.0),
-            disk_write: rate(counters.disk.1, previous.disk.1),
+            mhz: average_mhz(&cpuinfo),
+            temp_c: temps.iter().find(|t| t.label == "cpu").map(|t| t.celsius),
+            load: loadavg(&loadavg_text),
+            mem_total: field("MemTotal"),
+            mem_available: field("MemAvailable"),
+            swap_total: field("SwapTotal"),
+            swap_free: field("SwapFree"),
+            net_rx,
+            net_tx,
+            disk_read,
+            disk_write,
             uptime_secs: self
                 .read("proc/uptime")
                 .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok())
                 .map_or(0, |s| s as u64),
+            temps,
+            cpu_mhz: cpu_mhz(&cpuinfo),
+            psi: match (pressure("cpu"), pressure("memory"), pressure("io")) {
+                (Some(c), Some(m), Some(i)) => Some([c, m, i]),
+                _ => None,
+            },
+            procs_running,
+            procs_total,
+            mem_cached: field("Cached") + field("Buffers"),
+            zfs_arc: self.read("proc/spl/kstat/zfs/arcstats").and_then(|t| {
+                t.lines().find_map(|l| {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    (f.first() == Some(&"size")).then(|| f.get(2)?.parse().ok())?
+                })
+            }),
+            disks: counters.disks.len() as u32,
+            top_net,
+            top_disk,
         };
         self.last = Some((now, counters));
         Some(stats)
@@ -116,23 +196,159 @@ impl HostSampler {
         !skip.iter().any(|p| name.starts_with(p)) && self.root.join("sys/block").join(name).exists()
     }
 
-    /// The CPU package temperature: AMD's `k10temp` (Tctl), Intel's `coretemp`, else the first
-    /// thermal zone.
-    fn temperature(&self) -> Option<f32> {
-        let hwmon = self.root.join("sys/class/hwmon");
-        let mut found: HashMap<String, PathBuf> = HashMap::new();
-        for entry in fs::read_dir(&hwmon).ok()?.flatten() {
-            if let Ok(name) = fs::read_to_string(entry.path().join("name")) {
-                found.insert(name.trim().to_string(), entry.path());
+    /// Every temperature worth showing, hottest-first within a kind:
+    /// - the CPU: `k10temp`/`zenpower` Tctl, Intel's package, else a board chip's CPU sensor
+    ///   (`nct6687`'s "AMD TSI"), else the first thermal zone;
+    /// - the CPU's dies (Tccd1, Tccd2), the GPU's edge, each NVMe drive;
+    /// - the hottest memory module and hard disk, with how many there are;
+    /// - each NIC that has a sensor.
+    fn temperatures(&self) -> Vec<Temp> {
+        let mut cpu: Option<(u8, f32)> = None; // (preference, °C), lower is better
+        let (mut dies, mut gpu, mut nvme, mut nics) = (Vec::new(), None, Vec::new(), Vec::new());
+        let (mut dimm, mut hdd): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        fn offer(cpu: &mut Option<(u8, f32)>, rank: u8, c: f32) {
+            if cpu.is_none_or(|(r, _)| rank < r) {
+                *cpu = Some((rank, c));
             }
         }
-        let milli = ["k10temp", "coretemp", "zenpower", "cpu_thermal"]
-            .iter()
-            .find_map(|n| found.get(*n))
-            .and_then(|dir| read_number(&dir.join("temp1_input")))
-            .or_else(|| read_number(&self.root.join("sys/class/thermal/thermal_zone0/temp")))?;
-        Some(milli as f32 / 1000.0)
+        let hwmon = self.root.join("sys/class/hwmon");
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&hwmon)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        dirs.sort();
+        for dir in dirs {
+            let Ok(name) = fs::read_to_string(dir.join("name")) else {
+                continue;
+            };
+            let name = name.trim();
+            let sensors = sensors(&dir);
+            let first = sensors.first().map(|(_, c)| *c);
+            match name {
+                "k10temp" | "zenpower" => {
+                    for (label, c) in &sensors {
+                        match label.as_str() {
+                            // temp1 is Tctl, labelled or not.
+                            "Tctl" | "Tdie" | "temp1" => offer(&mut cpu, 0, *c),
+                            l if l.starts_with("Tccd") => {
+                                dies.push(Temp {
+                                    label: format!("ccd{}", &l[4..]),
+                                    celsius: *c,
+                                    count: 1,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "coretemp" => {
+                    if let Some((_, c)) = sensors.iter().find(|(l, _)| l.starts_with("Package")) {
+                        offer(&mut cpu, 0, *c);
+                    }
+                }
+                n if n.starts_with("nct") || n.starts_with("it87") || n.starts_with("asus") => {
+                    if let Some((_, c)) = sensors
+                        .iter()
+                        .find(|(l, _)| l.contains("TSI") || l.contains("CPUTIN") || l == "CPU")
+                    {
+                        offer(&mut cpu, 1, *c);
+                    }
+                }
+                "amdgpu" if gpu.is_none() => {
+                    gpu = sensors
+                        .iter()
+                        .find(|(l, _)| l == "edge")
+                        .map(|(_, c)| *c)
+                        .or(first);
+                }
+                "nvme" => {
+                    let device = fs::read_link(dir.join("device"))
+                        .ok()
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| format!("nvme{}", nvme.len()));
+                    if let Some(c) = first {
+                        nvme.push(Temp {
+                            label: device,
+                            celsius: c,
+                            count: 1,
+                        });
+                    }
+                }
+                "spd5118" | "jc42" => dimm.extend(first),
+                "drivetemp" => hdd.extend(first),
+                n if n.starts_with("r8169")
+                    || n.starts_with("en")
+                    || n.starts_with("eth")
+                    || n.starts_with("atlantic")
+                    || n.starts_with("ixgbe")
+                    || n.starts_with("mlx")
+                    || n.starts_with("bnxt") =>
+                {
+                    if let Some(c) = first {
+                        let label = if n.starts_with("r8169") { "nic" } else { n };
+                        nics.push(Temp {
+                            label: label.to_string(),
+                            celsius: c,
+                            count: 1,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cpu.is_none() {
+            if let Some(m) = read_number(&self.root.join("sys/class/thermal/thermal_zone0/temp")) {
+                offer(&mut cpu, 2, m as f32 / 1000.0);
+            }
+        }
+        let hottest = |label: &str, all: &[f32]| {
+            all.iter().copied().reduce(f32::max).map(|c| Temp {
+                label: label.to_string(),
+                celsius: c,
+                count: all.len() as u32,
+            })
+        };
+        nvme.sort_by(|a, b| a.label.cmp(&b.label));
+        let mut out: Vec<Temp> = cpu
+            .map(|(_, c)| Temp {
+                label: "cpu".into(),
+                celsius: c,
+                count: 1,
+            })
+            .into_iter()
+            .collect();
+        out.extend(dies);
+        out.extend(gpu.map(|c| Temp {
+            label: "gpu".into(),
+            celsius: c,
+            count: 1,
+        }));
+        out.extend(nvme);
+        out.extend(hottest("dimm", &dimm));
+        out.extend(nics);
+        out.extend(hottest("hdd", &hdd));
+        out
     }
+}
+
+/// A hwmon device's temperatures in °C, by label (`temp3` when unlabelled), in sensor order.
+fn sensors(dir: &Path) -> Vec<(String, f32)> {
+    let mut found: Vec<(u32, String, f32)> = fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let n: u32 = name.strip_prefix("temp")?.strip_suffix("_input")?.parse().ok()?;
+                    let milli = read_number(&e.path())?;
+                    let label = fs::read_to_string(dir.join(format!("temp{n}_label")))
+                        .map(|l| l.trim().to_string())
+                        .unwrap_or_else(|_| format!("temp{n}"));
+                    Some((n, label, milli as f32 / 1000.0))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort_by_key(|(n, _, _)| *n);
+    found.into_iter().map(|(_, l, c)| (l, c)).collect()
 }
 
 fn read_number(path: &Path) -> Option<i64> {
@@ -162,8 +378,8 @@ fn cpu_counters(stat: &str) -> Vec<(u64, u64)> {
     out
 }
 
-/// Received and sent bytes over the real interfaces of `/proc/net/dev`.
-fn net_bytes(dev: &str) -> (u64, u64) {
+/// Received and sent bytes of each real interface of `/proc/net/dev`.
+fn net_counters(dev: &str) -> HashMap<String, (u64, u64)> {
     let virtual_ = ["lo", "veth", "docker", "br-", "virbr", "vnet", "tap", "tun"];
     dev.lines()
         .filter_map(|line| {
@@ -173,13 +389,14 @@ fn net_bytes(dev: &str) -> (u64, u64) {
                 return None;
             }
             let f: Vec<u64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            Some((*f.first()?, *f.get(8)?))
+            Some((name.to_string(), (*f.first()?, *f.get(8)?)))
         })
-        .fold((0, 0), |(r, t), (r2, t2)| (r + r2, t + t2))
+        .collect()
 }
 
-/// Bytes read and written by the disks of `/proc/diskstats` that `whole` accepts.
-fn disk_bytes(stats: &str, whole: impl Fn(&str) -> bool) -> (u64, u64) {
+/// Bytes read and written, and milliseconds with I/O in flight, of each disk of
+/// `/proc/diskstats` that `whole` accepts.
+fn disk_counters(stats: &str, whole: impl Fn(&str) -> bool) -> HashMap<String, (u64, u64, u64)> {
     stats
         .lines()
         .filter_map(|line| {
@@ -190,9 +407,10 @@ fn disk_bytes(stats: &str, whole: impl Fn(&str) -> bool) -> (u64, u64) {
             }
             let read: u64 = f.get(5)?.parse().ok()?;
             let written: u64 = f.get(9)?.parse().ok()?;
-            Some((read * 512, written * 512))
+            let ticks: u64 = f.get(12)?.parse().ok()?;
+            Some((name.to_string(), (read * 512, written * 512, ticks)))
         })
-        .fold((0, 0), |(r, w), (r2, w2)| (r + r2, w + w2))
+        .collect()
 }
 
 /// `/proc/meminfo` in bytes.
@@ -213,6 +431,16 @@ fn loadavg(text: &str) -> [f64; 3] {
         f.next().unwrap_or(0.0),
         f.next().unwrap_or(0.0),
     ]
+}
+
+/// The clock of each logical CPU, in `/proc/cpuinfo` order.
+fn cpu_mhz(cpuinfo: &str) -> Vec<u16> {
+    cpuinfo
+        .lines()
+        .filter(|l| l.starts_with("cpu MHz"))
+        .filter_map(|l| l.split_once(':')?.1.trim().parse::<f64>().ok())
+        .map(|m| m.min(f64::from(u16::MAX)) as u16)
+        .collect()
 }
 
 fn average_mhz(cpuinfo: &str) -> Option<u32> {
@@ -313,5 +541,8 @@ mod tests {
         assert!(!s.cpus.is_empty());
         assert!(s.mem_total > 0);
         assert!(!s.allowed.is_empty());
+        assert_eq!(s.cpu_mhz.len(), s.cpus.len());
+        // This machine has a CPU sensor of some kind.
+        assert!(s.temps.iter().any(|t| t.label == "cpu"), "{:?}", s.temps);
     }
 }

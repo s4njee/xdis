@@ -1,6 +1,6 @@
 //! The live view's look, after xs-rs's progress display (xsyncv4 `rs/xs-rs/src/progress.rs`):
-//! rich-style `━` bars with half cells, NERV red on a crimson track that turns EVA-01 green when
-//! full, sizes in amber, rates in alert red, times in Unit-01 purple. Each machine gets a
+//! rich-style `━` bars with half cells, crimson on a dark crimson track that turns EVA-01 green
+//! when full, sizes in amber, rates in alert red, times in Unit-01 purple. Each machine gets a
 //! btop-like panel: CPU history, a meter per CPU, memory, network, disk and xdo's own share.
 
 use std::io::{self, IsTerminal};
@@ -71,16 +71,21 @@ impl Style {
 
 type Rgb = (u8, u8, u8);
 
-const NERV_RED: Rgb = (255, 28, 52);
+/// Crimson in place of xs-rs's brighter NERV red (asked for on 2026-12-08), on a deeper track.
+const CRIMSON: Rgb = (220, 20, 60);
 const EVA_GREEN: Rgb = (140, 255, 46);
-const CRIMSON: Rgb = (72, 10, 24);
+const CRIMSON_TRACK: Rgb = (58, 6, 20);
 const AMBER: Rgb = (255, 140, 0);
-const ALERT_RED: Rgb = (255, 82, 82);
+/// Rates: a lighter crimson, to read as text.
+const CRIMSON_LIGHT: Rgb = (236, 64, 96);
 const UNIT01_PURPLE: Rgb = (176, 112, 255);
-const RULE: Rgb = (110, 40, 56);
+const RULE: Rgb = (104, 24, 42);
+/// Text on the TUI's black background.
+const PLAIN: Rgb = (214, 214, 220);
+const DIM: Rgb = (122, 114, 126);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Ink {
+pub(crate) enum Ink {
     Plain,
     Dim,
     /// Rules and the empty part of a meter.
@@ -111,7 +116,7 @@ fn level_rgb(level: u8) -> Rgb {
     if l <= 50.0 {
         blend(EVA_GREEN, AMBER, l / 50.0)
     } else {
-        blend(AMBER, NERV_RED, (l - 50.0) / 50.0)
+        blend(AMBER, CRIMSON, (l - 50.0) / 50.0)
     }
 }
 
@@ -148,11 +153,11 @@ impl Ink {
             Ink::Dim => return Some("2".into()),
             Ink::Rule => (RULE, "2;31"),
             Ink::Live => (EVA_GREEN, "92"),
-            Ink::Fill => (NERV_RED, "91"),
+            Ink::Fill => (CRIMSON, "31"),
             Ink::Done => (EVA_GREEN, "92"),
-            Ink::Track => (CRIMSON, "31"),
+            Ink::Track => (CRIMSON_TRACK, "2;31"),
             Ink::Size => (AMBER, "33"),
-            Ink::Rate => (ALERT_RED, "31"),
+            Ink::Rate => (CRIMSON_LIGHT, "31"),
             Ink::Time => (UNIT01_PURPLE, "35"),
             Ink::Failed => return Some(format!("1;{}", Ink::Fill.sgr(palette)?)),
             Ink::Level(l) => (
@@ -160,7 +165,7 @@ impl Ink {
                 match l {
                     0..=49 => "92",
                     50..=79 => "93",
-                    _ => "91",
+                    _ => "31",
                 },
             ),
         };
@@ -169,6 +174,28 @@ impl Ink {
             Palette::Ansi256 => format!("38;5;{}", nearest_256(rgb)),
             _ => format!("38;2;{};{};{}", rgb.0, rgb.1, rgb.2),
         })
+    }
+}
+
+impl Ink {
+    /// The colour on the TUI's black background, always 24-bit.
+    pub(crate) fn tui(self) -> ratatui::style::Style {
+        use ratatui::style::{Color, Modifier};
+        let rgb = |(r, g, b): Rgb| Color::Rgb(r, g, b);
+        let base = ratatui::style::Style::new().bg(Color::Black);
+        match self {
+            Ink::Plain => base.fg(rgb(PLAIN)),
+            Ink::Dim => base.fg(rgb(DIM)),
+            Ink::Rule => base.fg(rgb(RULE)),
+            Ink::Live | Ink::Done => base.fg(rgb(EVA_GREEN)),
+            Ink::Fill => base.fg(rgb(CRIMSON)),
+            Ink::Track => base.fg(rgb(CRIMSON_TRACK)),
+            Ink::Size => base.fg(rgb(AMBER)),
+            Ink::Rate => base.fg(rgb(CRIMSON_LIGHT)),
+            Ink::Time => base.fg(rgb(UNIT01_PURPLE)),
+            Ink::Failed => base.fg(rgb(CRIMSON)).add_modifier(Modifier::BOLD),
+            Ink::Level(l) => base.fg(rgb(level_rgb(l))),
+        }
     }
 }
 
@@ -220,10 +247,10 @@ fn clip(text: &str, columns: usize) -> String {
 
 /// A line as coloured runs, measured and clipped by its text alone.
 #[derive(Default, Debug, Clone)]
-struct Line(Vec<(Ink, String)>);
+pub(crate) struct Line(pub(crate) Vec<(Ink, String)>);
 
 impl Line {
-    fn push(&mut self, ink: Ink, text: impl Into<String>) -> &mut Self {
+    pub(crate) fn push(&mut self, ink: Ink, text: impl Into<String>) -> &mut Self {
         let text = text.into();
         if !text.is_empty() {
             match self.0.last_mut() {
@@ -234,8 +261,18 @@ impl Line {
         self
     }
 
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         self.0.iter().map(|(_, t)| width(t)).sum()
+    }
+
+    /// The line for ratatui.
+    pub(crate) fn tui(&self) -> ratatui::text::Line<'static> {
+        ratatui::text::Line::from(
+            self.0
+                .iter()
+                .map(|(ink, text)| ratatui::text::Span::styled(text.clone(), ink.tui()))
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// The line in `palette`, cut to `columns`; a cut line ends with `…`.
@@ -269,7 +306,7 @@ impl Line {
 
 /// A progress bar `w` columns wide, xs-rs's: `━` runs, red then green when full, on a crimson
 /// track, with a half cell at the edge. Without colour the track needs other glyphs to show.
-fn push_bar(line: &mut Line, frac: f64, w: usize, style: Style) {
+pub(crate) fn push_bar(line: &mut Line, frac: f64, w: usize, style: Style) {
     let frac = if frac.is_finite() {
         frac.clamp(0.0, 1.0)
     } else {
@@ -306,7 +343,7 @@ fn push_bar(line: &mut Line, frac: f64, w: usize, style: Style) {
 }
 
 /// A load meter, btop's: cells coloured by how loaded, on a dim track.
-fn push_meter(line: &mut Line, percent: u8, w: usize, style: Style) {
+pub(crate) fn push_meter(line: &mut Line, percent: u8, w: usize, style: Style) {
     let filled = (usize::from(percent.min(100)) * w).div_ceil(100).min(w);
     let filled = if percent > 0 { filled.max(1) } else { 0 };
     let (on, off) = match (style.palette, style.unicode) {
@@ -319,7 +356,7 @@ fn push_meter(line: &mut Line, percent: u8, w: usize, style: Style) {
 }
 
 /// The last `w` values (0-100) as a sparkline, each cell coloured by its value.
-fn push_sparkline(line: &mut Line, values: &[u8], w: usize, style: Style) {
+pub(crate) fn push_sparkline(line: &mut Line, values: &[u8], w: usize, style: Style) {
     const BLOCKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
     const ASCII: [&str; 8] = ["_", ".", ":", "-", "=", "+", "*", "#"];
     let glyphs = if style.unicode { &BLOCKS } else { &ASCII };
@@ -359,7 +396,7 @@ pub fn hms(d: Duration) -> String {
 }
 
 /// `2d 10h`, `6h 27m`, `12m`.
-fn uptime(secs: u64) -> String {
+pub(crate) fn uptime(secs: u64) -> String {
     let (d, h, m) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
     if d > 0 {
         format!("{d}d {h}h")
@@ -371,7 +408,7 @@ fn uptime(secs: u64) -> String {
 }
 
 /// `31.0/61.9 GiB`, one unit when both share it, as xs-rs shows sizes.
-fn size_pair(done: u64, total: u64) -> String {
+pub(crate) fn size_pair(done: u64, total: u64) -> String {
     let (done, total) = (human_bytes(done), human_bytes(total));
     match (done.split_once(' '), total.split_once(' ')) {
         (Some((d, a)), Some((t, b))) if a == b => format!("{d}/{t} {b}"),
@@ -379,7 +416,7 @@ fn size_pair(done: u64, total: u64) -> String {
     }
 }
 
-fn rate(bytes_per_sec: u64) -> String {
+pub(crate) fn rate(bytes_per_sec: u64) -> String {
     format!("{}/s", human_bytes(bytes_per_sec))
 }
 
@@ -389,7 +426,7 @@ fn cpu_list(cpus: &[u16]) -> String {
     crate::cpus::list(&as_usize)
 }
 
-fn thousands(n: usize) -> String {
+pub(crate) fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -402,7 +439,7 @@ fn thousands(n: usize) -> String {
 }
 
 /// The CPU model without the marketing: "AMD Ryzen 9 7950X".
-fn short_cpu(model: &str) -> String {
+pub(crate) fn short_cpu(model: &str) -> String {
     let cut = [
         " 16-Core",
         " 12-Core",
@@ -422,7 +459,7 @@ fn short_cpu(model: &str) -> String {
 
 /// How much of each machine panel is shown, most first; the first that fits the screen wins.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Detail {
+pub(crate) enum Detail {
     /// Everything, with a meter per CPU.
     Full,
     /// Without the per-CPU meters.
@@ -457,7 +494,8 @@ pub fn render(snapshot: &Snapshot, columns: usize, rows: usize, style: Style) ->
 /// Open archives shown at most; the rest are counted.
 const UNIT_ROWS: usize = 8;
 
-fn build(s: &Snapshot, w: usize, detail: Detail, unit_rows: usize, style: Style) -> Vec<Line> {
+/// The run: state, times, the progress bar and counts, and the bytes converted.
+pub(crate) fn header(s: &Snapshot, w: usize, style: Style) -> Vec<Line> {
     let dot = if style.unicode { " · " } else { " - " };
     let mut out = Vec::new();
 
@@ -526,6 +564,11 @@ fn build(s: &Snapshot, w: usize, detail: Detail, unit_rows: usize, style: Style)
         );
     }
     out.push(converted);
+    out
+}
+
+fn build(s: &Snapshot, w: usize, detail: Detail, unit_rows: usize, style: Style) -> Vec<Line> {
+    let mut out = header(s, w, style);
 
     // A panel per machine.
     for worker in &s.workers {
@@ -564,7 +607,7 @@ fn build(s: &Snapshot, w: usize, detail: Detail, unit_rows: usize, style: Style)
     out
 }
 
-fn unit_row(u: &UnitRow, style: Style) -> Line {
+pub(crate) fn unit_row(u: &UnitRow, style: Style) -> Line {
     let mut line = Line::default();
     line.push(Ink::Plain, "  ");
     let frac = if u.total == 0 {
@@ -607,7 +650,38 @@ fn xdo_line(wk: &WorkerRow, host: Option<&HostStats>, style: Style) -> Line {
     line
 }
 
+/// How hot a sensor is on a 0-100 scale, from where its kind runs cool to its limit.
+pub(crate) fn heat(label: &str, celsius: f32) -> u8 {
+    let (cool, limit) = match label {
+        "cpu" => (50.0, 95.0),
+        l if l.starts_with("ccd") => (50.0, 95.0),
+        "gpu" => (50.0, 100.0),
+        l if l.starts_with("nvme") => (40.0, 80.0),
+        "dimm" => (40.0, 85.0),
+        "hdd" => (30.0, 55.0),
+        _ => (45.0, 100.0),
+    };
+    ((celsius - cool) / (limit - cool) * 100.0).clamp(0.0, 100.0) as u8
+}
+
+pub(crate) fn push_temp(line: &mut Line, label: &str, celsius: f32, style: Style) {
+    line.push(Ink::Level(heat(label, celsius)), format!("{celsius:.0}"))
+        .push(Ink::Dim, if style.unicode { "°" } else { "C" });
+}
+
+pub(crate) fn average(cpus: &[u8]) -> u8 {
+    (cpus.iter().map(|&c| usize::from(c)).sum::<usize>() / cpus.len().max(1)) as u8
+}
+
 fn panel(wk: &WorkerRow, w: usize, detail: Detail, style: Style) -> Vec<Line> {
+    let (title, body) = panel_parts(wk, w, detail, style);
+    let mut out = vec![rule(title, w, style)];
+    out.extend(body);
+    out
+}
+
+/// A machine's panel: its title, and its lines `w` columns wide.
+pub(crate) fn panel_parts(wk: &WorkerRow, w: usize, detail: Detail, style: Style) -> (Line, Vec<Line>) {
     let dot = if style.unicode { " · " } else { " - " };
     let mut out = Vec::new();
     let mut title = Line::default();
@@ -616,74 +690,118 @@ fn panel(wk: &WorkerRow, w: usize, detail: Detail, style: Style) -> Vec<Line> {
         title.push(Ink::Dim, dot).push(Ink::Plain, short_cpu(cpu));
     }
     if let Some(h) = &wk.host {
+        let h = &h.stats;
         title
             .push(Ink::Dim, dot)
-            .push(Ink::Dim, format!("{} threads", h.stats.cpus.len()))
+            .push(Ink::Plain, h.cpus.len().to_string())
+            .push(Ink::Dim, " threads")
             .push(Ink::Dim, dot)
             .push(Ink::Dim, "up ")
-            .push(Ink::Time, uptime(h.stats.uptime_secs));
+            .push(Ink::Time, uptime(h.uptime_secs));
+        if h.procs_total > 0 {
+            title
+                .push(Ink::Dim, dot)
+                .push(Ink::Plain, format!("{}/{}", h.procs_running, h.procs_total))
+                .push(Ink::Dim, " tasks");
+        }
     }
     if !wk.state.is_empty() {
         title.push(Ink::Dim, dot).push(Ink::Size, wk.state.clone());
     }
-    out.push(rule(title, w, style));
 
     let Some(host) = &wk.host else {
         out.push(xdo_line(wk, None, style));
-        return out;
+        return (title, out);
     };
     let h = &host.stats;
-    let average = h.cpus.iter().map(|&c| usize::from(c)).sum::<usize>() / h.cpus.len().max(1);
+    let avg = average(&h.cpus);
 
-    // CPU: history, now, clock, temperature, load.
+    // CPU: history, now, clock, load, pressure stall.
     let mut tail = Line::default();
-    tail.push(Ink::Level(average as u8), format!(" {average:>3}%"));
+    tail.push(Ink::Level(avg), format!(" {avg:>3}%"));
     if let Some(mhz) = h.mhz {
-        tail.push(Ink::Plain, format!("  {:.2}", f64::from(mhz) / 1000.0))
-            .push(Ink::Dim, " GHz");
-    }
-    if let Some(t) = h.temp_c {
-        // 50 °C is cool, 95 °C is the Ryzen limit.
-        let level = ((t - 50.0) / 45.0 * 100.0).clamp(0.0, 100.0) as u8;
-        tail.push(Ink::Plain, "  ")
-            .push(Ink::Level(level), format!("{t:.0}"))
-            .push(Ink::Dim, if style.unicode { "°C" } else { " C" });
+        tail.push(Ink::Plain, format!(" {:.2}", f64::from(mhz) / 1000.0))
+            .push(Ink::Dim, "GHz");
     }
     tail.push(Ink::Dim, "  load ").push(
         Ink::Plain,
-        format!("{:.2} {:.2} {:.2}", h.load[0], h.load[1], h.load[2]),
+        format!("{:.1} {:.1} {:.1}", h.load[0], h.load[1], h.load[2]),
     );
+    if let Some([cpu, mem, io]) = h.psi {
+        tail.push(Ink::Dim, "  stall ");
+        for (name, v) in [("cpu", cpu), ("mem", mem), ("io", io)] {
+            tail.push(Ink::Dim, format!("{name} "))
+                .push(Ink::Level(v.min(100.0) as u8), format!("{v:.0}%"))
+                .push(Ink::Plain, " ");
+        }
+    }
     let mut cpu = Line::default();
     cpu.push(Ink::Dim, " cpu  ");
-    let spark_w = w.saturating_sub(cpu.width() + tail.width() + 1).clamp(8, 90);
+    let spark_w = w.saturating_sub(cpu.width() + tail.width() + 1).clamp(8, 120);
     push_sparkline(&mut cpu, &host.history, spark_w, style);
     for (ink, text) in tail.0 {
         cpu.push(ink, text);
     }
     out.push(cpu);
 
+    // Every temperature, hottest of a kind with how many it stands for.
+    if !h.temps.is_empty() {
+        let mut temp = Line::default();
+        temp.push(Ink::Dim, " temp");
+        let mut last_kind = "";
+        for t in &h.temps {
+            let kind = if t.label.starts_with("ccd") {
+                "ccd"
+            } else if t.label.starts_with("nvme") {
+                "nvme"
+            } else {
+                t.label.as_str()
+            };
+            if kind == last_kind {
+                temp.push(Ink::Plain, " ");
+            } else {
+                temp.push(Ink::Plain, "  ");
+                temp.push(Ink::Dim, format!("{kind} "));
+            }
+            last_kind = kind;
+            push_temp(&mut temp, &t.label, t.celsius, style);
+            if t.count > 1 {
+                temp.push(Ink::Dim, format!(" of {}", t.count));
+            }
+        }
+        out.push(temp);
+    }
+
     if detail == Detail::Full {
         out.extend(core_grid(h, w, style));
     }
 
-    // Memory and swap.
+    // Memory: used, cache, ZFS ARC, swap.
     let used = h.mem_total.saturating_sub(h.mem_available);
-    let mem_pct = (used.saturating_mul(100)).checked_div(h.mem_total).unwrap_or(0) as u8;
+    let mem_pct = used.saturating_mul(100).checked_div(h.mem_total).unwrap_or(0) as u8;
     let mut mem = Line::default();
     mem.push(Ink::Dim, " mem  ");
-    push_meter(&mut mem, mem_pct, 20, style);
-    mem.push(Ink::Level(mem_pct), format!(" {mem_pct:>3}%  "))
+    push_meter(&mut mem, mem_pct, 16, style);
+    mem.push(Ink::Level(mem_pct), format!(" {mem_pct:>3}% "))
         .push(Ink::Size, size_pair(used, h.mem_total));
+    if h.mem_cached > 0 {
+        mem.push(Ink::Dim, "  cache ")
+            .push(Ink::Size, human_bytes(h.mem_cached));
+    }
+    if let Some(arc) = h.zfs_arc {
+        mem.push(Ink::Dim, "  arc ").push(Ink::Size, human_bytes(arc));
+    }
     if h.swap_total > 0 {
         let swap_used = h.swap_total.saturating_sub(h.swap_free);
-        mem.push(Ink::Dim, "   swap ")
-            .push(Ink::Size, size_pair(swap_used, h.swap_total));
+        let swap_pct = (swap_used * 100).checked_div(h.swap_total).unwrap_or(0) as u8;
+        mem.push(Ink::Dim, "  swap ")
+            .push(Ink::Level(swap_pct), size_pair(swap_used, h.swap_total));
     }
     out.push(mem);
 
-    // Network and disks.
+    // Network and disks: totals, the busiest interface and disk.
     let (down, up) = if style.unicode {
-        ("↓ ", "↑ ")
+        ("↓", "↑")
     } else {
         ("in ", "out ")
     };
@@ -691,30 +809,55 @@ fn panel(wk: &WorkerRow, w: usize, detail: Detail, style: Style) -> Vec<Line> {
     io.push(Ink::Dim, " net  ")
         .push(Ink::Dim, down)
         .push(Ink::Rate, rate(h.net_rx))
-        .push(Ink::Dim, "  ")
+        .push(Ink::Dim, " ")
         .push(Ink::Dim, up)
-        .push(Ink::Rate, rate(h.net_tx))
-        .push(Ink::Dim, "     disk  read ")
+        .push(Ink::Rate, rate(h.net_tx));
+    if let Some(n) = &h.top_net {
+        io.push(Ink::Dim, " (").push(Ink::Plain, n.name.clone());
+        if let Some(mbps) = n.mbps {
+            let speed = if mbps >= 1000 && mbps % 1000 == 0 {
+                format!("{}G", mbps / 1000)
+            } else if mbps >= 1000 {
+                format!("{:.1}G", f64::from(mbps) / 1000.0)
+            } else {
+                format!("{mbps}M")
+            };
+            io.push(Ink::Dim, format!(" {speed}"));
+        }
+        io.push(Ink::Dim, ")");
+    }
+    io.push(Ink::Dim, "   disk  r ")
         .push(Ink::Rate, rate(h.disk_read))
-        .push(Ink::Dim, "  write ")
+        .push(Ink::Dim, " w ")
         .push(Ink::Rate, rate(h.disk_write));
+    if let Some(d) = &h.top_disk {
+        io.push(Ink::Dim, "  busiest ")
+            .push(Ink::Plain, d.name.clone())
+            .push(Ink::Plain, " ")
+            .push(Ink::Level(d.busy), format!("{}%", d.busy));
+        if h.disks > 1 {
+            io.push(Ink::Dim, format!(" of {}", h.disks));
+        }
+    }
     out.push(io);
 
     out.push(xdo_line(wk, Some(h), style));
-    out
+    (title, out)
 }
 
-/// A meter per CPU, btop's grid: numbered down the columns. xdo's own CPUs have green numbers.
+/// A meter per CPU, btop's grid: numbered down the columns, each with its use and clock. xdo's
+/// own CPUs have green numbers.
 fn core_grid(h: &HostStats, w: usize, style: Style) -> Vec<Line> {
     let n = h.cpus.len();
     if n == 0 {
         return Vec::new();
     }
-    const METER: usize = 8;
-    const GAP: usize = 3;
-    // " 12 ■■■■····  45%"
-    let cell = 4 + METER + 5;
-    let fit = ((w.saturating_sub(1) + GAP) / (cell + GAP)).clamp(1, 8);
+    const METER: usize = 5;
+    const GAP: usize = 2;
+    let clocks = h.cpu_mhz.len() == n;
+    // " 12 ■■■■■ 45% 5.1"
+    let cell = 4 + METER + 4 + if clocks { 4 } else { 0 };
+    let fit = ((w.saturating_sub(1) + GAP) / (cell + GAP)).clamp(1, 16);
     let rows = n.div_ceil(fit);
     let cols = n.div_ceil(rows);
     let all_allowed = h.allowed.is_empty() || h.allowed.len() >= n;
@@ -742,29 +885,36 @@ fn core_grid(h: &HostStats, w: usize, style: Style) -> Vec<Line> {
                 format!("{i:>3} "),
             );
             push_meter(&mut line, pct, METER, style);
-            line.push(Ink::Level(pct), format!(" {pct:>3}%"));
+            line.push(Ink::Level(pct), format!("{pct:>3}%"));
+            if clocks {
+                line.push(Ink::Dim, format!(" {:.1}", f64::from(h.cpu_mhz[i]) / 1000.0));
+            }
         }
         out.push(line);
     }
     out
 }
 
-fn compact_worker(wk: &WorkerRow, style: Style) -> Line {
+pub(crate) fn compact_worker(wk: &WorkerRow, style: Style) -> Line {
     let mut line = Line::default();
     line.push(Ink::Live, format!("  {:<8}", wk.name));
     if let Some(host) = &wk.host {
         let h = &host.stats;
-        let average = h.cpus.iter().map(|&c| usize::from(c)).sum::<usize>() / h.cpus.len().max(1);
+        let avg = average(&h.cpus);
         line.push(Ink::Dim, " cpu ")
-            .push(Ink::Level(average as u8), format!("{average:>3}%"));
-        if let Some(t) = h.temp_c {
-            line.push(Ink::Dim, format!(" {t:.0}"))
-                .push(Ink::Dim, if style.unicode { "°C" } else { " C" });
+            .push(Ink::Level(avg), format!("{avg:>3}%"));
+        if let Some(t) = h.temps.first() {
+            line.push(Ink::Plain, " ");
+            push_temp(&mut line, &t.label, t.celsius, style);
         }
         let used = h.mem_total.saturating_sub(h.mem_available);
         let pct = (used * 100).checked_div(h.mem_total).unwrap_or(0) as u8;
         line.push(Ink::Dim, " mem ")
             .push(Ink::Level(pct), format!("{pct:>3}%"));
+        if let Some([_, _, io]) = h.psi {
+            line.push(Ink::Dim, " io stall ")
+                .push(Ink::Level(io.min(100.0) as u8), format!("{io:.0}%"));
+        }
     }
     let mut xdo = xdo_line(wk, None, style);
     // " xdo  " is said by the name here.
@@ -802,6 +952,40 @@ mod tests {
                 disk_read: 120 << 20,
                 disk_write: 40 << 20,
                 uptime_secs: 2 * 86_400 + 10 * 3600,
+                temps: vec![
+                    xdo_proto::Temp {
+                        label: "cpu".into(),
+                        celsius: 71.0,
+                        count: 1,
+                    },
+                    xdo_proto::Temp {
+                        label: "nvme0".into(),
+                        celsius: 44.0,
+                        count: 1,
+                    },
+                    xdo_proto::Temp {
+                        label: "dimm".into(),
+                        celsius: 52.0,
+                        count: 2,
+                    },
+                ],
+                cpu_mhz: vec![4850; cpus],
+                psi: Some([3.0, 0.0, 12.5]),
+                procs_running: 30,
+                procs_total: 900,
+                mem_cached: 20 << 30,
+                zfs_arc: Some(8 << 30),
+                top_net: Some(xdo_proto::NetLink {
+                    name: "enp20s0".into(),
+                    mbps: Some(2500),
+                    rx: 2 << 20,
+                    tx: 14 << 20,
+                }),
+                top_disk: Some(xdo_proto::DiskBusy {
+                    name: "sda".into(),
+                    busy: 64,
+                }),
+                disks: 6,
             },
             history: (0..200).map(|i| (i % 100) as u8).collect(),
             cpu: Some("AMD Ryzen 9 7950X 16-Core Processor".into()),
@@ -865,23 +1049,37 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.starts_with("── local · AMD Ryzen 9 7950X · 32 threads · up 2d 10h ─")),
+                .any(|l| l
+                    .starts_with("── local · AMD Ryzen 9 7950X · 32 threads · up 2d 10h · 30/900 tasks ─")),
             "{text}"
         );
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("4.85 GHz  71°C  load 14.20 12.80 10.10")),
+                .any(|l| l.contains("46% 4.85GHz  load 14.2 12.8 10.1  stall cpu 3% mem 0% io 12%")),
             "{text}"
         );
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains(" mem  ") && l.contains("62%  40.0/64.0 GiB   swap 0 B/8.0 GiB")),
+                .any(|l| l == " temp  cpu 71°  nvme 44°  dimm 52° of 2"),
+            "{text}"
+        );
+        // Each CPU's clock beside its meter.
+        assert!(
+            lines.iter().any(|l| l.starts_with("   0 ·····  0% 4.8 ")),
             "{text}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("net  ↓ 2.0 MiB/s  ↑ 14.0 MiB/s")),
+            lines.iter().any(|l| l.contains(" mem  ")
+                && l.contains("62% 40.0/64.0 GiB  cache 20.0 GiB  arc 8.0 GiB  swap 0 B/8.0 GiB")),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("net  ↓2.0 MiB/s ↑14.0 MiB/s (enp20s0 2.5G)")
+                    && l.contains("busiest sda 64% of 6")),
             "{text}"
         );
         assert!(
@@ -936,9 +1134,9 @@ mod tests {
             unicode: true,
         };
         let lines = render(&snapshot(), 120, 200, style);
-        // The progress bar: NERV red on the crimson track.
-        assert!(lines[1].contains("\x1b[38;2;255;28;52m━"), "{:?}", lines[1]);
-        assert!(lines[1].contains("\x1b[38;2;72;10;24m"), "{:?}", lines[1]);
+        // The progress bar: crimson on a dark crimson track.
+        assert!(lines[1].contains("\x1b[38;2;220;20;60m━"), "{:?}", lines[1]);
+        assert!(lines[1].contains("\x1b[38;2;58;6;20m"), "{:?}", lines[1]);
         // Times in Unit-01 purple, sizes in amber.
         assert!(
             lines[0].contains("\x1b[38;2;176;112;255m0:14:32"),
@@ -972,7 +1170,7 @@ mod tests {
     fn loads_go_green_to_amber_to_red() {
         assert_eq!(level_rgb(0), EVA_GREEN);
         assert_eq!(level_rgb(50), AMBER);
-        assert_eq!(level_rgb(100), NERV_RED);
+        assert_eq!(level_rgb(100), CRIMSON);
         let mut line = Line::default();
         push_meter(&mut line, 50, 8, Style::PLAIN);
         assert_eq!(line.render(Palette::None, 80, true), "■■■■····");
