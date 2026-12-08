@@ -30,12 +30,27 @@ pub struct WorkerArgs {
     pub slots: u32,
     /// Scratch root for remote workers; the local worker reads and writes staging directly.
     pub scratch: Option<PathBuf>,
+    /// This host's xs-rs, whose version goes into the fingerprint.
+    pub xs_rs: Option<PathBuf>,
+}
+
+/// How often the worker checks whether its fingerprint changed (E8.5): `$XDO_FINGERPRINT_INTERVAL`
+/// seconds, or 10 minutes.
+fn fingerprint_interval() -> Duration {
+    let secs = std::env::var("XDO_FINGERPRINT_INTERVAL")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|s| *s > 0.0)
+        .unwrap_or(600.0);
+    Duration::from_secs_f64(secs)
 }
 
 enum Input {
     Line(String),
     Eof,
     Signal(i32),
+    /// The fingerprint changed since the last one sent.
+    Fingerprint(Value),
     Ended {
         task_id: i64,
         epoch: i64,
@@ -190,15 +205,43 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
         },
         None => None,
     };
+    // The fingerprint (E8.1), calibration included: a few seconds at most.
+    let tools = Tools::from_env();
+    let work = match &scratch {
+        Some(s) => s.session_dir.join("xdo-calibration"),
+        None => std::env::temp_dir().join(format!("xdo-calibration-{}", std::process::id())),
+    };
+    let fingerprint = crate::fingerprint::collect(&tools, args.xs_rs.as_deref(), &work);
+    {
+        // E8.5: recheck the cheap part now and then, and the whole fingerprint when that changed.
+        let (tools, xs_rs, tx) = (tools.clone(), args.xs_rs.clone(), tx.clone());
+        let mut last_id = fingerprint.id.clone();
+        let mut last_state = crate::fingerprint::cheap_state(&tools, xs_rs.as_deref());
+        let interval = fingerprint_interval();
+        thread::spawn(move || loop {
+            thread::sleep(interval);
+            let state = crate::fingerprint::cheap_state(&tools, xs_rs.as_deref());
+            if state == last_state {
+                continue;
+            }
+            last_state = state;
+            let fp = crate::fingerprint::collect(&tools, xs_rs.as_deref(), &work);
+            if fp.id != last_id {
+                last_id = fp.id.clone();
+                if tx.send(Input::Fingerprint(fp.to_json())).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     out.send(&FromWorker::HelloAck {
         proto: PROTOCOL_VERSION,
         xdo_version: env!("CARGO_PKG_VERSION").into(),
         slots: args.slots,
         scratch_root: scratch.as_ref().map(|s| s.session_dir.display().to_string()),
-        fingerprint: Value::Null,
+        fingerprint: fingerprint.to_json(),
     })?;
 
-    let tools = Tools::from_env();
     let mut queue: VecDeque<(i64, Task)> = VecDeque::new();
     let mut running: HashMap<i64, (i64, CancelToken)> = HashMap::new();
     // Every task this session started, until `release`: its scratch directories.
@@ -246,6 +289,7 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
         let sent = match input {
             Input::Eof => break "the coordinator closed the channel".into(),
             Input::Signal(sig) => break format!("signal {sig}"),
+            Input::Fingerprint(fingerprint) => out.send(&FromWorker::FingerprintChanged { fingerprint }),
             Input::Ended {
                 task_id,
                 epoch,

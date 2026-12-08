@@ -18,6 +18,8 @@ pub mod exit {
     pub const OK: u8 = 0;
     pub const FAILED: u8 = 1;
     pub const USAGE: u8 = 2;
+    /// Every worker was excluded because its fingerprint differs (E8.4).
+    pub const NO_WORKERS: u8 = 3;
     /// Ctrl-C stopped the run; rerunning resumes it.
     pub const INTERRUPTED: u8 = 130;
 }
@@ -61,6 +63,9 @@ struct WorkerCmd {
     /// Scratch root for task files copied to this host
     #[arg(long, value_name = "DIR")]
     scratch: Option<PathBuf>,
+    /// This host's xs-rs, reported in the fingerprint
+    #[arg(long, value_name = "PATH")]
+    xs_rs: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -106,6 +111,12 @@ struct ComicsAvifArgs {
     /// Use only this worker from the config; repeat for several [default: every worker]
     #[arg(long = "worker", value_name = "NAME")]
     workers: Vec<String>,
+    /// Accept a worker whose fingerprint differs from the baseline, by fingerprint ID; repeatable
+    #[arg(long, value_name = "ID")]
+    accept_mismatch: Vec<String>,
+    /// Exclude this worker, without asking, if its fingerprint differs; repeatable
+    #[arg(long, value_name = "NAME")]
+    exclude_worker: Vec<String>,
     /// Start even though czbtoavif seems to be running
     #[arg(long)]
     ignore_czbtoavif: bool,
@@ -124,6 +135,8 @@ pub fn main() -> ExitCode {
         Err(e) => {
             let code = if e.downcast_ref::<ConfigError>().is_some() {
                 exit::USAGE
+            } else if e.downcast_ref::<comics::NoWorkers>().is_some() {
+                exit::NO_WORKERS
             } else {
                 exit::FAILED
             };
@@ -141,6 +154,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         return crate::worker::main(crate::worker::WorkerArgs {
             slots: slots.max(1),
             scratch: w.scratch.clone(),
+            xs_rs: w.xs_rs.clone(),
         });
     }
     let config = Config::load(cli.config.as_deref())?;
@@ -264,6 +278,8 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Resu
         workers: worker_specs(config, &args.workers, args.jobs)?,
         xs_rs: config.coordinator.xs_rs_path.resolve_local(),
         state_dir: db.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        accept_mismatch: args.accept_mismatch.clone(),
+        exclude_workers: args.exclude_worker.clone(),
         ignore_czbtoavif: args.ignore_czbtoavif,
         page_timeout: std::time::Duration::from_secs(args.page_timeout.max(1)),
         drain_timeout: std::time::Duration::from_secs(args.drain_timeout),

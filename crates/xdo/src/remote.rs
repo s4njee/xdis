@@ -262,10 +262,11 @@ pub fn deploy(
     transfer(xs.send_files(source_dir, &files, &tree))?;
     let build = format!(
         "cd {tree} && c=cargo && if [ -x \"$HOME/.cargo/bin/cargo\" ]; then c=\"$HOME/.cargo/bin/cargo\"; fi && \
-         CARGO_TARGET_DIR={target} \"$c\" build --release --locked -p xdo --bin xdo >&2 && \
+         XDO_GIT_REV={rev} CARGO_TARGET_DIR={target} \"$c\" build --release --locked -p xdo --bin xdo >&2 && \
          cp {target}/release/xdo {bin}/.upload-{n} && mv -f {bin}/.upload-{n} {bin}/{n} && \
          rm -rf {tree} && {bin}/{n} --version",
         tree = sh_quote(&tree),
+        rev = sh_quote(env!("XDO_GIT_REV")),
         target = sh_quote(&format!("{abs}/src/target")),
         bin = sh_quote(&bin),
         n = sh_quote(&name),

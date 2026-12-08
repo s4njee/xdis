@@ -723,7 +723,7 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** steps 1–5 are implemented, except for the manual host setup (E0.2, E0.3), which
+**Status (2026-12-08):** steps 1–6 are implemented, except for the manual host setup (E0.2, E0.3), which
 waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01), and the parts of step 5 that need a
 second host (listed in the step 5 notes). `scripts/check.sh` passes.
 
@@ -789,6 +789,28 @@ Step 5 notes:
 - On this machine `/tmp` is a tmpfs with a per-user quota that other sessions nearly fill; when it runs out,
   tests fail with "ledger database error: disk I/O error". Run `TMPDIR=$PWD/target/tmp scripts/check.sh` then.
 
+Step 6 notes:
+- The fingerprint is `crates/xdo/src/fingerprint.rs`: flat `name → value` fields, and the ID is the first 16 hex
+  digits of the xxh3-128 of their canonical JSON. The git revision comes from `crates/xdo/build.rs`
+  (`XDO_GIT_REV` overrides it; the source deploy passes the coordinator's). Calibration
+  (`xdo_jobs::comics::calibrate`) encodes the three images in `crates/xdo-jobs/calibration/` in well under a
+  second; the gray-ICC JPEG fails in avifenc and takes the magick fallback.
+- Workers send the fingerprint with `hello_ack`. They recheck the cheap part every `XDO_FINGERPRINT_INTERVAL`
+  seconds (default 600) and send `fingerprint_changed` when it moves; a reconnect is a new `hello_ack`.
+- The coordinator side is `crates/xdo/src/comics/mismatch.rs`. The baseline is the first fingerprint of the run
+  (`runs.baseline_fingerprint`); decisions go in `approvals` (accept, exclude, baseline). Schema v2 adds
+  `runs.mixed_chunks` for the E8.6 answer.
+- Blocking differences exclude the worker without asking. Without a terminal, confirm differences exclude it and
+  print the `--accept-mismatch` ID; with no worker left, xdo exits 3. `XDO_TEST_ASSUME_TTY=1` makes the tests
+  interactive. Lines typed before a question is open are kept for the next one, as at a terminal.
+- E8.5: results from a worker whose fingerprint is not approved are held in memory (the task stays leased), then
+  accepted on `a`/`b` or requeued on `e` or if the worker is lost; nothing is held in the ledger across a crash.
+- E8.6 asks before packing an archive whose chunks differ in calibration output; `r` encodes the chunks that
+  differ from the baseline again, only on baseline-like workers. Without a terminal, mixed archives are kept.
+- `xdo doctor` (E8.4) is left for step 7, with the other commands of E10.
+- The end-to-end tests are in `crates/xdo/tests/comics.rs` ("Mismatch detection"); the fake avifenc reads
+  `XDO_FAKE_VERSION`, `XDO_FAKE_VERSION_FILE` and `XDO_FAKE_PREFIX`.
+
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
    - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
@@ -802,7 +824,7 @@ Step 5 notes:
 4. *Done.* **E6** (commit intents) and **E1.3** (reconcile), with fault injection.
 5. *Done, except what needs a second host.* **E4.2–E4.4** (XsRsTransport), after XDO-01 and XDO-02 land in
    xsyncv4, then **E11** (self-deploy) and **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
-6. **E8**: mismatch detection and prompts.
+6. *Done, except `xdo doctor` (moved to step 7).* **E8**: mismatch detection and prompts.
 7. **E10**: the display and the remaining commands.
 8. **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
 9. **E12.3**: real acceptance, then the full Dekai run.

@@ -149,6 +149,42 @@ pub fn encode_page(tools: &Tools, image: &Path, avif: &Path, cancel: &CancelToke
     })
 }
 
+/// The calibration set (plan.md E8.1): tiny images built into the binary, which every worker
+/// encodes so that differences in output bytes show before any archive is converted. They cover a
+/// color JPEG, an RGBA PNG, and a grayscale JPEG with a gray ICC profile, which takes the
+/// ImageMagick fallback. The gray profile is a minimal gamma-2.2 profile written for xdo.
+pub const CALIBRATION: [(&str, &[u8]); 3] = [
+    ("color.jpg", include_bytes!("../calibration/color.jpg")),
+    ("rgba.png", include_bytes!("../calibration/rgba.png")),
+    ("gray-icc.jpg", include_bytes!("../calibration/gray-icc.jpg")),
+];
+
+/// Encodes the calibration set in `dir` (created, then removed) exactly as pages are encoded, and
+/// returns each image's output hash (xxh3-128), or `error: <first line>` if it failed.
+pub fn calibrate(tools: &Tools, dir: &Path, cancel: &CancelToken) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    let _ = fs::create_dir_all(dir);
+    for (name, bytes) in CALIBRATION {
+        let image = dir.join(name);
+        let avif = dir.join(format!("{name}.avif"));
+        let result = fs::write(&image, bytes)
+            .map_err(|e| format!("write {}: {e}", image.display()))
+            .and_then(|()| match encode_page(tools, &image, &avif, cancel) {
+                Ok(()) => xdo_zip::hash_file(&avif)
+                    .map(|(_, h)| h)
+                    .map_err(|e| e.to_string()),
+                Err(TaskError::Cancelled) => Err("cancelled".into()),
+                Err(TaskError::Failed { message, .. }) => Err(message),
+            });
+        results.push((
+            name.to_string(),
+            result.unwrap_or_else(|e| format!("error: {}", e.lines().next().unwrap_or(""))),
+        ));
+    }
+    let _ = fs::remove_dir_all(dir);
+    results
+}
+
 /// True if `avifdec --info` output reports `name: value`, matched as czbtoavif matches it: the key
 /// trimmed of `*` and compared without case, and only the first word of the value.
 fn reports(info: &str, name: &str, value: &str) -> bool {

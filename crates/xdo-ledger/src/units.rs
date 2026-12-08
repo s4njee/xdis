@@ -35,6 +35,8 @@ pub struct TaskRecord {
     pub error_class: Option<ErrorClass>,
     pub last_error: Option<String>,
     pub manifest_json: Option<String>,
+    /// The fingerprint whose session produced the output (E8.6).
+    pub fingerprint_id: Option<String>,
 }
 
 /// How a unit settles.
@@ -189,7 +191,8 @@ impl Ledger {
     /// A unit's tasks, by index.
     pub fn tasks(&self, unit_id: i64) -> Result<Vec<TaskRecord>> {
         let mut stmt = self.conn().prepare(
-            "SELECT id, unit_id, idx, state, spec_json, epoch, failures, error_class, last_error, manifest_json
+            "SELECT id, unit_id, idx, state, spec_json, epoch, failures, error_class, last_error, manifest_json,
+                    fingerprint_id
              FROM tasks WHERE unit_id = ?1 ORDER BY idx",
         )?;
         let rows = stmt
@@ -205,12 +208,25 @@ impl Ledger {
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, Option<String>>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
             .map(
-                |(id, unit_id, idx, state, spec_json, epoch, failures, class, last_error, manifest_json)| {
+                |(
+                    id,
+                    unit_id,
+                    idx,
+                    state,
+                    spec_json,
+                    epoch,
+                    failures,
+                    class,
+                    last_error,
+                    manifest_json,
+                    fingerprint_id,
+                )| {
                     Ok(TaskRecord {
                         id,
                         unit_id,
@@ -222,6 +238,7 @@ impl Ledger {
                         error_class: class.map(|c| parse("task", id, &c)).transpose()?,
                         last_error,
                         manifest_json,
+                        fingerprint_id,
                     })
                 },
             )

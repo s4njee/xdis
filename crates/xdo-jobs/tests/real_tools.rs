@@ -160,3 +160,30 @@ fn a_missing_tool_is_a_capability_failure() {
         "{err:?}"
     );
 }
+
+/// E8.1: the calibration set encodes with the real tools, the gray-ICC image through the
+/// ImageMagick fallback, the same way every time, in well under 5 s.
+#[test]
+fn calibration_is_deterministic_and_quick() {
+    if !["avifenc", "avifdec", "magick"].into_iter().all(have) {
+        eprintln!("skipped: avifenc, avifdec and magick are needed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tools = Tools::from_env();
+    let started = std::time::Instant::now();
+    let first = xdo_jobs::comics::calibrate(&tools, &dir.path().join("a"), &CancelToken::new());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let second = xdo_jobs::comics::calibrate(&tools, &dir.path().join("b"), &CancelToken::new());
+    assert_eq!(first, second);
+    let names: Vec<&str> = first.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["color.jpg", "rgba.png", "gray-icc.jpg"]);
+    for (name, hash) in &first {
+        assert_eq!(hash.len(), 32, "{name}: {hash}");
+    }
+    assert!(!dir.path().join("a").exists(), "calibration cleans up");
+}

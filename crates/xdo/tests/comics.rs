@@ -1,7 +1,9 @@
 //! End-to-end `xdo run comics-avif` on this machine (plan.md §6 step 2), with stand-ins for avifenc
-//! and avifdec so the tests run anywhere and fast. The fake encoder writes `AVIF:` and the page's
-//! bytes, optionally padded (`XDO_FAKE_PAD`) or after a pause (`XDO_FAKE_SLEEP`), and fails on
-//! pages containing `BADPAGE` while `XDO_FAKE_FAIL` is set.
+//! and avifdec so the tests run anywhere and fast. The fake encoder writes `AVIF:` (or
+//! `$XDO_FAKE_PREFIX`) and the page's bytes, optionally padded (`XDO_FAKE_PAD`) or after a pause
+//! (`XDO_FAKE_SLEEP`), and fails on pages containing `BADPAGE` while `XDO_FAKE_FAIL` is set. Its
+//! `--version` is `$XDO_FAKE_VERSION`, or the contents of `$XDO_FAKE_VERSION_FILE`. Calibration
+//! encodes are neither slowed nor logged.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -12,11 +14,17 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const FAKE_AVIFENC: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then
+  if [ -n "$XDO_FAKE_VERSION_FILE" ] && [ -f "$XDO_FAKE_VERSION_FILE" ]; then cat "$XDO_FAKE_VERSION_FILE"
+  else echo "Version: ${XDO_FAKE_VERSION:-1.0.0} (aom [enc/dec]:v3.0.0)"; fi
+  exit 0
+fi
 for a; do in="$out"; out="$a"; done
-if [ -n "$XDO_FAKE_SLEEP" ]; then sleep "$XDO_FAKE_SLEEP"; fi
-if [ -n "$XDO_FAKE_LOG" ]; then echo "$in" >> "$XDO_FAKE_LOG"; fi
+case "$in" in *xdo-calibration*) calibration=1 ;; *) calibration= ;; esac
+if [ -z "$calibration" ] && [ -n "$XDO_FAKE_SLEEP" ]; then sleep "$XDO_FAKE_SLEEP"; fi
+if [ -z "$calibration" ] && [ -n "$XDO_FAKE_LOG" ]; then echo "$in" >> "$XDO_FAKE_LOG"; fi
 if [ -n "$XDO_FAKE_FAIL" ] && grep -q BADPAGE "$in"; then echo "broken page" >&2; exit 1; fi
-{ printf 'AVIF:'; cat "$in"; if [ -n "$XDO_FAKE_PAD" ]; then head -c "$XDO_FAKE_PAD" /dev/zero; fi; } > "$out"
+{ printf '%s' "${XDO_FAKE_PREFIX:-AVIF:}"; cat "$in"; if [ -n "$XDO_FAKE_PAD" ]; then head -c "$XDO_FAKE_PAD" /dev/zero; fi; } > "$out"
 "#;
 
 const FAKE_AVIFDEC: &str = "#!/bin/sh\nprintf ' * Bit Depth : 10\\n * Format    : YUV444\\n'\n";
@@ -440,6 +448,7 @@ fn a_killed_run_resumes_where_it_stopped() {
         .env("XDO_DB", env.path().join("state/xdo.db"))
         .env("XDO_TOOL_AVIFENC", env.path().join("avifenc"))
         .env("XDO_TOOL_AVIFDEC", env.path().join("avifdec"))
+        .env("XDO_TOOL_MAGICK", "/nonexistent/magick")
         .env("XDO_FAKE_SLEEP", "0.1")
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -916,6 +925,17 @@ fn remote_env() -> Option<Env> {
     Some(env)
 }
 
+/// Like [`remote_env`], with these variables set for everything on the "remote" side.
+fn remote_env_exporting(vars: &[(&str, &str)]) -> Option<Env> {
+    let env = remote_env()?;
+    let exports: String = vars.iter().map(|(k, v)| format!("export {k}='{v}'\n")).collect();
+    script(
+        &env.path().join("fakessh"),
+        &FAKE_SSH.replace("exec sh -c", &format!("{exports}exec sh -c")),
+    );
+    Some(env)
+}
+
 fn ssh_vars(env: &Env) -> (&'static str, String) {
     ("XDO_SSH", env.path().join("fakessh").display().to_string())
 }
@@ -1126,4 +1146,277 @@ fn ctrl_c_with_an_ssh_worker_drains_or_aborts_cleanly() {
         }
         assert!(remote_leftovers(&env).is_empty(), "{:?}", remote_leftovers(&env));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mismatch detection (plan.md E8)
+
+/// The fingerprint ID xdo suggests for `--accept-mismatch`.
+fn accept_hint(err: &str) -> String {
+    let at = err.find("--accept-mismatch ").expect("an --accept-mismatch hint") + "--accept-mismatch ".len();
+    err[at..].chars().take_while(|c| c.is_ascii_hexdigit()).collect()
+}
+
+/// Runs xdo as if at a terminal (`XDO_TEST_ASSUME_TTY`), typing `input`.
+fn xdo_typing(env: &Env, args: &[&str], vars: &[(&str, &str)], input: &str) -> Output {
+    let mut child = env
+        .command(args, vars)
+        .env("XDO_TEST_ASSUME_TTY", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_differing_worker_is_excluded_without_a_terminal_and_accepted_by_id() {
+    let Some(env) = remote_env_exporting(&[("XDO_FAKE_VERSION", "2.0.0")]) else {
+        return;
+    };
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let (k, v) = ssh_vars(&env);
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let out = env.xdo(&args, &[(k, &v), ("XDO_FAKE_LOG", log_s), SLOW[0]]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("Baseline fingerprint: "), "{err}");
+    assert!(err.contains("Worker far is excluded: its fingerprint "), "{err}");
+    assert!(
+        err.contains("tool.avifenc.version") && err.contains("2.0.0"),
+        "{err}"
+    );
+    assert_all_converted(&env, 3, 4);
+    assert_eq!(remote_encodes(&env, &log), 0, "the excluded worker encoded pages");
+    let id = accept_hint(&err);
+    assert_eq!(id.len(), 16, "{err}");
+
+    // The same fingerprint, accepted by ID: no question, and the worker is used.
+    for i in 3..8 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    let out = env.xdo(
+        &[&args[..], &["--accept-mismatch", &id]].concat(),
+        &[(k, &v), ("XDO_FAKE_LOG", log_s), SLOW[0]],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains(&format!("fingerprint {id} is accepted (--accept-mismatch)")),
+        "{err}"
+    );
+    assert_all_converted(&env, 8, 4);
+    assert!(remote_encodes(&env, &log) > 0, "{err}");
+}
+
+#[test]
+fn a_worker_without_an_encoder_cannot_be_used() {
+    let Some(env) = remote_env_exporting(&[("XDO_TOOL_AVIFENC", "/nonexistent/avifenc")]) else {
+        return;
+    };
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    let (k, v) = ssh_vars(&env);
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let out = env.xdo(&args, &[(k, &v), SLOW[0]]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("Worker far cannot be used: "), "{err}");
+    assert!(err.contains("tool.avifenc") && err.contains("blocking"), "{err}");
+    assert_all_converted(&env, 3, 4);
+}
+
+#[test]
+fn an_accepted_worker_is_remembered_for_the_run() {
+    let Some(env) = remote_env_exporting(&[("XDO_FAKE_VERSION", "2.0.0")]) else {
+        return;
+    };
+    for i in 0..4 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    // A broken book keeps the run active, so the rerun resumes it.
+    write_zip(
+        &env.lib().join("Broken.cbz"),
+        &[("001.jpg", b"BADPAGE", CompressionMethod::Stored)],
+    );
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let (k, v) = ssh_vars(&env);
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let vars = [
+        (k, v.as_str()),
+        ("XDO_FAKE_LOG", log_s),
+        ("XDO_FAKE_FAIL", "1"),
+        SLOW[0],
+    ];
+    let out = xdo_typing(&env, &args, &vars, "a\n");
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("[a] accept for this run"), "{err}");
+    assert!(err.contains("Worker far accepted for this run."), "{err}");
+    assert!(remote_encodes(&env, &log) > 0, "{err}");
+
+    // Resumed: the decision stands, so nothing is asked (stdin is empty).
+    let out = xdo_typing(&env, &args, &vars, "");
+    let err = stderr(&out);
+    assert!(err.contains("Resuming run"), "{err}");
+    assert!(!err.contains("[a] accept"), "{err}");
+    assert!(!err.contains("excluded"), "{err}");
+}
+
+#[test]
+fn a_worker_can_become_the_baseline() {
+    let Some(env) = remote_env_exporting(&[("XDO_FAKE_VERSION", "2.0.0")]) else {
+        return;
+    };
+    for i in 0..4 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let (k, v) = ssh_vars(&env);
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    // `b` for far; then the local worker differs from the new baseline: `a`.
+    let out = xdo_typing(
+        &env,
+        &args,
+        &[(k, &v), ("XDO_FAKE_LOG", log_s), SLOW[0]],
+        "b\na\n",
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("Worker far is the new baseline"), "{err}");
+    assert!(err.contains("Worker local differs from the baseline"), "{err}");
+    assert!(err.contains("Worker local accepted for this run."), "{err}");
+    assert_all_converted(&env, 4, 4);
+}
+
+/// E8.6: a worker whose calibration output differs needs `yes`; archives that end up with chunks
+/// from both are kept mixed (`k`) or have the differing chunks encoded again on the baseline (`r`).
+#[test]
+fn archives_with_mixed_calibration_output_are_kept_or_reencoded() {
+    for answer in ["r", "k"] {
+        let Some(env) = remote_env_exporting(&[("XDO_FAKE_PREFIX", "AVIF2:")]) else {
+            return;
+        };
+        for i in 0..6 {
+            book(&env.lib().join(format!("Book {i}.cbz")), 6);
+        }
+        let (k, v) = ssh_vars(&env);
+        let args = [
+            "run",
+            "comics-avif",
+            "library",
+            "--in-place",
+            "--chunk-pages",
+            "2",
+        ];
+        let out = xdo_typing(&env, &args, &[(k, &v), SLOW[0]], &format!("a\nyes\n{answer}\n"));
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        assert!(err.contains("Its calibration output differs"), "{err}");
+        assert!(err.contains("Type yes to confirm"), "{err}");
+        assert!(err.contains("An archive mixes chunks"), "{err}");
+        assert_all_converted(&env, 6, 6);
+        let pages: Vec<Vec<u8>> = (0..6)
+            .flat_map(|i| members(&env.lib().join(format!("Book {i}.cbz"))))
+            .filter(|(n, _)| n.ends_with(".avif"))
+            .map(|(_, d)| d)
+            .collect();
+        let from_far = pages.iter().filter(|d| d.starts_with(b"AVIF2:")).count();
+        if answer == "r" {
+            assert!(err.contains("again on the baseline"), "{err}");
+            // Only whole archives that far encoded alone may keep its output.
+            for i in 0..6 {
+                let book: Vec<Vec<u8>> = members(&env.lib().join(format!("Book {i}.cbz")))
+                    .into_iter()
+                    .filter(|(n, _)| n.ends_with(".avif"))
+                    .map(|(_, d)| d)
+                    .collect();
+                let far = book.iter().filter(|d| d.starts_with(b"AVIF2:")).count();
+                assert!(far == 0 || far == book.len(), "Book {i} is mixed: {err}");
+            }
+        } else {
+            assert!(from_far > 0, "{err}");
+        }
+    }
+}
+
+/// E8.5 and E8.4: an upgrade in the middle of a run is noticed; without a terminal the worker is
+/// excluded, and with no worker left xdo exits 3. Accepting the new fingerprint finishes the run.
+#[test]
+fn a_fingerprint_change_mid_run_is_noticed() {
+    let env = Env::new();
+    for i in 0..4 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 6);
+    }
+    let version = env.path().join("version");
+    std::fs::write(&version, "Version: 1.0.0\n").unwrap();
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let vars = [
+        ("XDO_FAKE_VERSION_FILE", version.to_str().unwrap()),
+        ("XDO_FINGERPRINT_INTERVAL", "0.2"),
+        ("XDO_FAKE_LOG", log_s),
+        SLOW[0],
+    ];
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let child = env.start(&args, &vars);
+    while encodes(&log) < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::write(&version, "Version: 1.0.1\n").unwrap();
+    let (code, err, _) = finish(child);
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("Worker local's fingerprint changed to "), "{err}");
+    assert!(err.contains("Worker local is excluded"), "{err}");
+    assert!(err.contains("no worker is left"), "{err}");
+    assert!(env.wait_for_no_processes(5).is_empty(), "processes left");
+
+    let id = accept_hint(&err);
+    let out = env.xdo(&[&args[..], &["--accept-mismatch", &id]].concat(), &vars);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_all_converted(&env, 4, 6);
 }

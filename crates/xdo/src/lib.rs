@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod comics;
 pub mod config;
+pub mod fingerprint;
 pub mod guard;
 pub mod paths;
 pub mod remote;

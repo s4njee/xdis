@@ -12,7 +12,7 @@
 //! Staging (plan.md §4): `<root>/.xdo/runs/<run>/units/<unit>/{tasks,incoming,done}/<idx>`. The
 //! packed archive is written as `.xdo-part-<run>-<unit>` in the folder it will be published to.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -35,10 +35,15 @@ use xdo_proto::{FromWorker, ToWorker, LOST_AFTER_SECS};
 use xdo_transport::{LocalTransport, Outcome, TaskDirs, Transport, XsRsTransport};
 use xdo_zip::{ChunkSpec, Classification, ExpectedPage};
 
+use crate::fingerprint::Fingerprint;
 use crate::guard::{self, XDO_DIR};
 use crate::paths::is_archive;
 use crate::remote::{sh_quote, DeploySource, Ssh};
 use crate::session::{Session, SessionEvent};
+
+mod mismatch;
+
+pub use mismatch::NoWorkers;
 
 pub const JOB: &str = "comics-avif";
 /// The worker name recorded for chunks adopted from staging after a crash.
@@ -77,6 +82,10 @@ pub struct Options {
     pub xs_rs: PathBuf,
     /// Where ssh configs, xs-rs file lists and the copies deployed to workers are kept.
     pub state_dir: PathBuf,
+    /// Fingerprint IDs to accept without asking (E8.4).
+    pub accept_mismatch: Vec<String>,
+    /// Workers to exclude, rather than ask about, when their fingerprint differs (E8.4).
+    pub exclude_workers: Vec<String>,
     pub ignore_czbtoavif: bool,
     /// A task is cancelled and retried once it has run this long per page (E5.2).
     pub page_timeout: Duration,
@@ -469,6 +478,8 @@ enum Event {
         seq: u32,
         results: Vec<(i64, Outcome)>,
     },
+    /// A line typed at a mismatch prompt, or `None` once stdin is closed (E8.3).
+    Answer(Option<String>),
     /// The first or second Ctrl-C (or SIGTERM). A third exits at once.
     Interrupt(u32),
 }
@@ -522,6 +533,10 @@ struct OpenUnit {
     in_flight: usize,
     /// Set when a task gave up: the unit fails once its in-flight tasks return.
     failed: Option<String>,
+    /// Chunks that only a worker with the baseline's output may encode (E8.3, E8.6).
+    baseline_only: HashSet<u32>,
+    /// Packing waits for the answer about mixed chunks (E8.6).
+    awaiting_mixed: bool,
 }
 
 impl OpenUnit {
@@ -568,6 +583,8 @@ struct InFlight {
     cancelled: Option<CancelWhy>,
     /// The output files to pull, from the worker's manifest.
     files: Vec<String>,
+    /// The fingerprint of the session that ran it (E8.6).
+    fingerprint: Option<String>,
 }
 
 /// What an ssh worker needs to be reached and deployed to.
@@ -605,11 +622,19 @@ struct Worker {
     pushes: usize,
     pulls: usize,
     to_pull: VecDeque<i64>,
+    /// The session's fingerprint (E8).
+    fingerprint: Option<Fingerprint>,
+    /// The fingerprint is approved: the worker gets tasks.
+    approved: bool,
+    /// Excluded for the rest of this invocation: never restarted.
+    excluded: bool,
+    /// Tasks that finished while the fingerprint awaited a decision (E8.5).
+    held: Vec<InFlight>,
 }
 
 impl Worker {
     fn ready(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.slots.is_some())
+        self.approved && !self.excluded && self.session.as_ref().is_some_and(|s| s.slots.is_some())
     }
 
     /// More tasks this worker should be given now: up to its slots locally, and a prefetch of
@@ -666,6 +691,7 @@ struct Driver<'a, W: Write> {
     delayed: Vec<(Instant, Ready)>,
     summary: Summary,
     settled: usize,
+    mismatch: mismatch::State,
 }
 
 /// Runs (or resumes) `run` to the end. The caller holds the run lock, and installed `signals`
@@ -705,6 +731,7 @@ pub fn run(
     let (events_tx, events) = mpsc::channel();
     ledger.end_open_sessions(&run.id, "coordinator restarted")?;
     let workers = make_workers(opts, &layout)?;
+    let mismatch = mismatch::State::load(ledger, &run.id)?;
     let mut driver = Driver {
         ledger,
         opts,
@@ -720,6 +747,7 @@ pub fn run(
         delayed: Vec::new(),
         summary: Summary::default(),
         settled: 0,
+        mismatch,
     };
     driver.reconcile(&discovered.candidates)?;
     let mut signals = signals;
@@ -814,6 +842,10 @@ fn make_workers(opts: &Options, layout: &Layout) -> anyhow::Result<Vec<Worker>> 
             pushes: 0,
             pulls: 0,
             to_pull: VecDeque::new(),
+            fingerprint: None,
+            approved: false,
+            excluded: false,
+            held: Vec::new(),
         });
     }
     Ok(workers)
@@ -838,6 +870,10 @@ fn connect_remote(
     if let Some(n) = slots {
         script.push_str(&format!(" --slots {n}"));
     }
+    script.push_str(&format!(
+        " --xs-rs {}",
+        crate::remote::sh_path(&r.xs.remote_xs_rs)
+    ));
     let session = Session::spawn(r.ssh.command(&script), name, run_id, session_id, on_event)
         .map_err(|e| format!("start {}: {e}", r.ssh.program.display()))?;
     Ok(Connected {
@@ -954,7 +990,15 @@ impl<W: Write> Driver<'_, W> {
                     self.abort()?;
                     return Ok(true);
                 }
-                Ok(event) => self.handle(event)?,
+                Ok(event) => {
+                    self.handle(event)?;
+                    self.take_typed()?;
+                    if self.mismatch.quit {
+                        let _ = writeln!(self.out, "Quitting.");
+                        self.abort()?;
+                        return Ok(true);
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => unreachable!("the driver holds a sender"),
             }
@@ -986,7 +1030,10 @@ impl<W: Write> Driver<'_, W> {
     }
 
     fn in_flight_total(&self) -> usize {
-        self.workers.iter().map(|w| w.in_flight.len()).sum()
+        self.workers
+            .iter()
+            .map(|w| w.in_flight.len() + w.held.len())
+            .sum()
     }
 
     fn slots_total(&self) -> usize {
@@ -1044,6 +1091,7 @@ impl<W: Write> Driver<'_, W> {
             if let Some(r) = &w.remote {
                 r.ssh.stop_master();
             }
+            let _ = self.requeue_held(i, reason);
             let in_flight: Vec<InFlight> = self.workers[i].in_flight.drain().map(|(_, f)| f).collect();
             for f in in_flight {
                 let _ = self.ledger.end_attempt(
@@ -1093,7 +1141,8 @@ impl<W: Write> Driver<'_, W> {
             };
             match &w.remote {
                 None => {
-                    let session = Session::local_command(w.slots).and_then(|cmd| {
+                    let xs_rs = Some(self.opts.xs_rs.as_path()).filter(|p| p.is_file());
+                    let session = Session::local_command(w.slots, xs_rs).and_then(|cmd| {
                         Session::spawn(cmd, &w.name, &self.layout.run_id, &session_id, on_event)
                     });
                     let session = session.with_context(|| format!("start worker {}", w.name))?;
@@ -1186,8 +1235,11 @@ impl<W: Write> Driver<'_, W> {
         };
         w.reset_transfers();
         w.scratch = None;
+        w.fingerprint = None;
+        w.approved = false;
         session.stop();
         self.ledger.end_session(&session.id, reason)?;
+        self.requeue_held(i, &format!("lost worker: {reason}"))?;
         let in_flight: Vec<InFlight> = self.workers[i].in_flight.drain().map(|(_, f)| f).collect();
         for f in in_flight {
             self.ledger.end_attempt(
@@ -1220,6 +1272,9 @@ impl<W: Write> Driver<'_, W> {
     /// lasts, every 5 s up to every 60 s (E5.4).
     fn schedule_restart(&mut self, i: usize, what: &str) -> anyhow::Result<()> {
         let w = &mut self.workers[i];
+        if w.excluded {
+            return Ok(());
+        }
         if w.finished_a_task {
             w.failures_in_row = 0;
         }
@@ -1343,8 +1398,8 @@ impl<W: Write> Driver<'_, W> {
         for wi in 0..self.workers.len() {
             if self.workers[wi].remote.is_none() {
                 while self.workers[wi].ready() && self.workers[wi].wants() > 0 {
-                    let Some((next, task_id)) = self.take_ready()? else {
-                        return Ok(());
+                    let Some((next, task_id)) = self.take_ready(wi)? else {
+                        break;
                     };
                     self.lease_task(wi, next, task_id, TaskState::Queued)?;
                     if !self.send_run_task(wi, task_id)? {
@@ -1358,7 +1413,7 @@ impl<W: Write> Driver<'_, W> {
                 let n = self.workers[wi].wants().min(BATCH_MAX);
                 let mut batch = Vec::new();
                 while batch.len() < n {
-                    let Some((next, task_id)) = self.take_ready()? else {
+                    let Some((next, task_id)) = self.take_ready(wi)? else {
                         break;
                     };
                     self.lease_task(wi, next, task_id, TaskState::Pushing)?;
@@ -1373,10 +1428,21 @@ impl<W: Write> Driver<'_, W> {
         Ok(())
     }
 
-    /// The next ready task that still has to run. Tasks of failed units are dropped, and a chunk
-    /// that finished before a crash without being recorded is adopted (E1.3).
-    fn take_ready(&mut self) -> anyhow::Result<Option<(Ready, i64)>> {
-        while let Some(next) = self.ready.pop_first() {
+    /// The next ready task that worker `wi` may run. Tasks of failed units are dropped, a chunk
+    /// that finished before a crash without being recorded is adopted (E1.3), and chunks to be
+    /// encoded on the baseline are left for baseline-like workers (E8.6).
+    fn take_ready(&mut self, wi: usize) -> anyhow::Result<Option<(Ready, i64)>> {
+        let baseline_like = self.baseline_like(wi);
+        loop {
+            let found = self.ready.iter().copied().find(|r| {
+                baseline_like
+                    || !self
+                        .open
+                        .get(&r.unit)
+                        .is_some_and(|u| u.baseline_only.contains(&r.idx))
+            });
+            let Some(next) = found else { break };
+            self.ready.remove(&next);
             let Some(unit) = self.open.get(&next.unit) else {
                 continue;
             };
@@ -1392,7 +1458,7 @@ impl<W: Write> Driver<'_, W> {
                         self.ledger
                             .begin_attempt(task_id, ADOPTED, None, TaskState::Verifying)?
                     {
-                        self.ledger.end_attempt(lease, &done_with(&manifest))?;
+                        self.ledger.end_attempt(lease, &done_with(&manifest, None))?;
                     }
                     self.open.get_mut(&next.unit).expect("open").remaining -= 1;
                     self.after_task(next.unit)?;
@@ -1430,6 +1496,7 @@ impl<W: Write> Driver<'_, W> {
                 deadline: None,
                 cancelled: None,
                 files: Vec::new(),
+                fingerprint: worker.fingerprint.as_ref().map(|f| f.id.clone()),
             },
         );
         self.open.get_mut(&next.unit).expect("open").in_flight += 1;
@@ -1591,7 +1658,7 @@ impl<W: Write> Driver<'_, W> {
                     format!("pull from {}: {e}", w.name),
                 )),
             };
-            self.on_task_result(f, result)?;
+            self.deliver(wi, f, result)?;
         }
         if let Some(s) = &mut self.workers[wi].session {
             let _ = s.send(&ToWorker::Release { task_ids: released });
@@ -1637,6 +1704,10 @@ impl<W: Write> Driver<'_, W> {
                 }
                 self.on_pulled(worker, results)
             }
+            Event::Answer(line) => {
+                self.on_answer(line);
+                Ok(())
+            }
             Event::Interrupt(_) => Ok(()),
         }
     }
@@ -1648,7 +1719,10 @@ impl<W: Write> Driver<'_, W> {
         let remote = w.remote.is_some();
         match msg {
             FromWorker::HelloAck {
-                slots, scratch_root, ..
+                slots,
+                scratch_root,
+                fingerprint,
+                ..
             } => {
                 session.slots = Some(slots);
                 w.slots = w
@@ -1662,6 +1736,7 @@ impl<W: Write> Driver<'_, W> {
                     w.scratch = Some(scratch);
                     let _ = writeln!(self.out, "Worker {} connected: {} slots.", w.name, w.slots);
                 }
+                return self.on_fingerprint(wi, &fingerprint, false);
             }
             FromWorker::TaskStarted { task_id, epoch } => {
                 if let Some(f) = w.in_flight.get(&task_id).filter(|f| f.lease.epoch == epoch) {
@@ -1713,7 +1788,7 @@ impl<W: Write> Driver<'_, W> {
                     Some(CancelWhy::UnitFailed) => Err(TaskError::Cancelled),
                     _ => Ok(()),
                 };
-                self.on_task_result(f, result)?;
+                self.deliver(wi, f, result)?;
             }
             FromWorker::TaskFailed {
                 task_id,
@@ -1750,9 +1825,10 @@ impl<W: Write> Driver<'_, W> {
                 };
                 self.on_task_result(f, result)?;
             }
-            FromWorker::TaskProgress { .. }
-            | FromWorker::Heartbeat { .. }
-            | FromWorker::FingerprintChanged { .. } => {}
+            FromWorker::FingerprintChanged { fingerprint } => {
+                return self.on_fingerprint(wi, &fingerprint, true);
+            }
+            FromWorker::TaskProgress { .. } | FromWorker::Heartbeat { .. } => {}
             FromWorker::Bye { reason } => {
                 if reason != "drained" {
                     let _ = writeln!(self.out, "Worker {} says goodbye: {reason}", w.name);
@@ -1805,6 +1881,7 @@ impl<W: Write> Driver<'_, W> {
     /// `incoming/`; a remote one's output was pulled there first (E4).
     fn on_task_result(&mut self, f: InFlight, result: Result<(), TaskError>) -> anyhow::Result<()> {
         let (id, idx, lease) = (f.unit, f.idx, f.lease);
+        let fingerprint = f.fingerprint.clone();
         if result.is_ok() {
             self.ledger.advance(lease, TaskState::Verifying)?;
         }
@@ -1823,7 +1900,8 @@ impl<W: Write> Driver<'_, W> {
                 fs::create_dir_all(done.parent().expect("done has a parent"))?;
                 fs::rename(&incoming, &done)
                     .with_context(|| format!("move {} into done/", incoming.display()))?;
-                self.ledger.end_attempt(lease, &done_with(&manifest))?;
+                self.ledger
+                    .end_attempt(lease, &done_with(&manifest, fingerprint))?;
                 unit.remaining -= 1;
             }
             Err(TaskError::Cancelled) => {
@@ -1915,6 +1993,9 @@ impl<W: Write> Driver<'_, W> {
             return self.settle(id, &path, UnitEnd::Failed(message));
         }
         if unit.remaining > 0 || unit.phase == Phase::Packing {
+            return Ok(());
+        }
+        if self.mixed_hold(id)? {
             return Ok(());
         }
         self.ledger.set_unit_state(id, UnitState::Finalizing)?;
@@ -2111,14 +2192,16 @@ impl OpenUnit {
             remaining: 0,
             in_flight: 0,
             failed: None,
+            baseline_only: HashSet::new(),
+            awaiting_mixed: false,
         }
     }
 }
 
-fn done_with(manifest: &Manifest) -> AttemptEnd {
+fn done_with(manifest: &Manifest, fingerprint_id: Option<String>) -> AttemptEnd {
     AttemptEnd::Done {
         manifest_json: Some(serde_json::to_string(manifest).expect("Manifest serializes")),
-        fingerprint_id: None,
+        fingerprint_id,
     }
 }
 

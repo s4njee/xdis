@@ -6,7 +6,13 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{Error, Result};
 
-pub(crate) const MIGRATIONS: &[&str] = &[V1];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2];
+
+/// Version 2: what to do with an archive whose chunks have different calibration output (E8.6),
+/// asked once per run.
+const V2: &str = r#"
+ALTER TABLE runs ADD COLUMN mixed_chunks TEXT CHECK (mixed_chunks IS NULL OR mixed_chunks IN ('keep', 'reencode'));
+"#;
 
 /// Version 1: every table named in plan.md E1.1.
 ///
