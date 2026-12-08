@@ -66,6 +66,8 @@ const PLANNING_ESTIMATE: usize = 4;
 const BATCH_MAX: usize = 32;
 /// Pushes, and separately pulls, in flight at once per ssh worker (E4.3).
 const TRANSFERS_MAX: usize = 2;
+/// A push must leave at least this share of a worker's scratch filesystem free (E9.2).
+const SCRATCH_RESERVE_DIVISOR: u64 = 10;
 /// An ssh worker that could not be reached, or was lost, is tried again after 5 s, doubling up
 /// to 60 s, for as long as the run lasts (E5.4).
 const REMOTE_RETRY_FIRST: u64 = 5;
@@ -712,6 +714,15 @@ struct Worker {
     pages: Meter,
     pushed: Meter,
     pulled: Meter,
+    /// Free and total scratch bytes, from the last heartbeat (E9.2). Nothing is pushed before
+    /// the session's first heartbeat.
+    space: Option<(u64, u64)>,
+    heard: bool,
+    /// Bytes of the pushes running, and of those started since that heartbeat.
+    pushing_bytes: u64,
+    unreported: u64,
+    /// A push is held back for space; the operator has been told.
+    waiting_for_space: bool,
 }
 
 impl Worker {
@@ -740,6 +751,10 @@ impl Worker {
         self.transport.cancel_all();
         self.pushes = 0;
         self.pulls = 0;
+        self.pushing_bytes = 0;
+        self.unreported = 0;
+        self.space = None;
+        self.heard = false;
         self.to_pull.clear();
         self.early.clear();
         if let Some(c) = self.connecting.take() {
@@ -960,6 +975,11 @@ fn make_workers(opts: &Options, layout: &Layout) -> anyhow::Result<Vec<Worker>> 
             pages: Meter::default(),
             pushed: Meter::default(),
             pulled: Meter::default(),
+            space: None,
+            heard: false,
+            pushing_bytes: 0,
+            unreported: 0,
+            waiting_for_space: false,
         });
     }
     Ok(workers)
@@ -1590,24 +1610,74 @@ impl<W: Write> Driver<'_, W> {
                 }
                 continue;
             }
-            // An ssh worker: push batches while it wants more and a push is free (E4.3).
+            // An ssh worker: push batches while it wants more, a push is free (E4.3), and its
+            // scratch has room (E9.2).
             while self.workers[wi].ready() && self.workers[wi].pushes < TRANSFERS_MAX {
                 let n = self.workers[wi].wants().min(BATCH_MAX);
                 let mut batch = Vec::new();
+                let mut batch_bytes = 0;
+                let mut held = false;
                 while batch.len() < n {
                     let Some((next, task_id)) = self.take_ready(wi)? else {
                         break;
                     };
+                    let dirs = self.layout.task_dirs(task_id, next.unit, next.idx);
+                    let bytes = dir_bytes(&self.layout.units_root().join(&dirs.input));
+                    if !self.room_for(wi, batch_bytes + bytes, bytes) {
+                        self.ready.insert(next);
+                        held = true;
+                        break;
+                    }
                     self.lease_task(wi, next, task_id, TaskState::Pushing)?;
-                    batch.push(self.layout.task_dirs(task_id, next.unit, next.idx));
+                    batch.push(dirs);
+                    batch_bytes += bytes;
                 }
                 if batch.is_empty() {
                     break;
                 }
+                let w = &mut self.workers[wi];
+                w.pushing_bytes += batch_bytes;
+                w.unreported += batch_bytes;
+                w.waiting_for_space = false;
                 self.start_transfer(wi, batch.into_iter().map(|d| (d, Vec::new())).collect(), true);
+                if held {
+                    break;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether ssh worker `wi` can take a push of `bytes` more (`file` of them in the next task)
+    /// now (E9.2). A whole-file job keeps at most `slots` files over 1 GB in a worker's scratch, and
+    /// no push may leave less than a tenth of the scratch filesystem free. Waiting for space is
+    /// reported once.
+    fn room_for(&mut self, wi: usize, bytes: u64, file: u64) -> bool {
+        let w = &mut self.workers[wi];
+        let whole_files = !matches!(self.opts.job, Job::Comics);
+        if whole_files && file >= xdo_transport::LARGE_FILE && w.in_flight.len() >= w.slots {
+            return false;
+        }
+        let Some((free, total)) = w.space else {
+            // A worker that reports no space (an older build) is not limited.
+            return w.heard;
+        };
+        let left = free.saturating_sub(w.unreported + bytes);
+        if left >= total / SCRATCH_RESERVE_DIVISOR {
+            return true;
+        }
+        if !w.waiting_for_space {
+            w.waiting_for_space = true;
+            let line = format!(
+                "{}: waiting for scratch space: {} to push, {} free of {}",
+                w.name,
+                display::human_bytes(bytes),
+                display::human_bytes(free.saturating_sub(w.unreported)),
+                display::human_bytes(total)
+            );
+            self.out.info(line);
+        }
+        false
     }
 
     /// The next ready task that worker `wi` may run. Tasks of failed units are dropped, a chunk
@@ -1907,6 +1977,8 @@ impl<W: Write> Driver<'_, W> {
                 if results.iter().any(|(_, o)| matches!(o, Outcome::Success)) {
                     self.workers[worker].pushed.add(Instant::now(), bytes);
                 }
+                let w = &mut self.workers[worker];
+                w.pushing_bytes = w.pushing_bytes.saturating_sub(bytes);
                 self.on_pushed(worker, results)
             }
             Event::Pulled {
@@ -2053,7 +2125,17 @@ impl<W: Write> Driver<'_, W> {
             FromWorker::FingerprintChanged { fingerprint } => {
                 return self.on_fingerprint(wi, &fingerprint, true);
             }
-            FromWorker::TaskProgress { .. } | FromWorker::Heartbeat { .. } => {}
+            FromWorker::Heartbeat {
+                scratch_free,
+                scratch_total,
+                ..
+            } => {
+                // The worker's disk now holds every finished push; running ones are still to come.
+                w.heard = true;
+                w.space = scratch_free.zip(scratch_total);
+                w.unreported = w.pushing_bytes;
+            }
+            FromWorker::TaskProgress { .. } => {}
             FromWorker::Bye { reason } => {
                 if reason != "drained" {
                     let _ = writeln!(self.out, "Worker {} says goodbye: {reason}", w.name);

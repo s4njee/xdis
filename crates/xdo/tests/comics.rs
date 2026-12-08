@@ -5,7 +5,7 @@
 //! `--version` is `$XDO_FAKE_VERSION`, or the contents of `$XDO_FAKE_VERSION_FILE`. Calibration
 //! encodes are neither slowed nor logged.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2246,4 +2246,67 @@ fn xd_resumes_after_ctrl_c_and_reruns_after_completion() {
     let out = xd(&env, &env.lib(), &args, &[("RAN", log_s)]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(encodes(&log), 16);
+}
+
+#[test]
+fn pushes_wait_for_scratch_space_on_the_worker() {
+    let Some(env) = remote_env() else { return };
+    text_files(&env, 4);
+    let (log_path, log) = cmd_log(&env);
+    let job = upcase_job(&env, Some("up"));
+    let (k, v) = ssh_vars(&env);
+    // The worker reports a full scratch disk until the test makes room (E9.2).
+    let space = env.path().join("space");
+    std::fs::write(&space, "50000 1000000").unwrap();
+    let space_s = space.to_str().unwrap().to_string();
+    let args = [
+        "run",
+        "command",
+        "--job",
+        job.to_str().unwrap(),
+        "library",
+        "--in-place",
+        "--worker",
+        "far",
+    ];
+    let mut cmd = env.command(
+        &args,
+        &[
+            (k, &v),
+            ("XDO_CMD_LOG", &log),
+            ("XDO_TEST_SCRATCH_SPACE_FILE", &space_s),
+        ],
+    );
+    let mut child = cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pipe = child.stderr.take().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let reader = {
+        let seen = seen.clone();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(pipe).lines() {
+                let mut s = seen.lock().unwrap();
+                s.push_str(&line.unwrap());
+                s.push('\n');
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    while !seen.lock().unwrap().contains("far: waiting for scratch space") {
+        assert!(started.elapsed().as_secs() < 30, "{}", seen.lock().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!log_path.exists(), "nothing ran while there was no room");
+    std::fs::write(&space, "900000 1000000").unwrap();
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    let err = seen.lock().unwrap().clone();
+    assert_eq!(status.code(), Some(0), "{err}");
+    assert!(err.contains("4 files: 4 converted"), "{err}");
+    assert_eq!(err.matches("waiting for scratch space").count(), 1, "{err}");
+    assert_eq!(encodes(&log_path), 4);
 }

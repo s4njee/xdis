@@ -723,7 +723,7 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** steps 1–8 are implemented (step 8 without E9.2), except for the manual host setup (E0.2, E0.3), which
+**Status (2026-12-08):** steps 1–8 are implemented (E9.2 without `--direct` and its measurements), except for the manual host setup (E0.2, E0.3), which
 waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01), and the parts of step 5 that need a
 second host (listed in the step 5 notes). `scripts/check.sh` passes.
 
@@ -853,8 +853,21 @@ Step 8 notes (E9):
 - Workers are started with `--job exec --tool …`. Their fingerprint then covers only the job's tools (path, plus
   the first line of `--version`, or `-version` for ffmpeg). It has no calibration, and a missing tool is
   blocking.
-- Not done: E9.2 (`-j 8`/`--direct` for files over 1 GB, scratch limits, and `statvfs` in heartbeats). It needs
-  the XDO-05 heartbeat field and measurements on the real link.
+- E9.2:
+  - Heartbeats carry `scratch_free` and `scratch_total` (`statvfs` of the session's scratch). They are
+    optional fields, so an older worker still parses. A worker sends its first heartbeat right after
+    `hello_ack`, and the coordinator pushes nothing to an ssh worker before that.
+  - A push that would leave less than 10% of the worker's scratch free waits, and the run log says
+    `<worker>: waiting for scratch space: …` once. The estimate is the last reported free space minus the
+    pushes started since that heartbeat.
+  - A whole-file job (command, xd) keeps at most `slots` files of 1 GB or more in a worker's scratch. Smaller
+    files keep the 1.5 × slots prefetch.
+  - A push whose largest file is 1 GB or more runs xs-rs with `-j8` (xs-rs splits one large file across
+    streams).
+  - Tested: the protocol fields, the stream count, and a run that waits on a full worker until the test makes
+    room (`XDO_TEST_SCRATCH_SPACE_FILE`). Not tested: the 1 GB slot cap (it needs files that size).
+  - Not done: `--direct`. This xs-rs build has no such option, and whether it helps can only be measured on
+    the 1 GbE link to apollo. The 10% reserve and `-j8` should be checked there too.
 - A completed run's inputs are not remembered: rerunning `--in-place` with the same extension converts again,
   as `fd -x` would. With `--output`, or another extension, files whose output exists are skipped.
 
@@ -906,7 +919,7 @@ Step 8 notes (E13, `xd`):
    xsyncv4, then **E11** (self-deploy) and **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
 6. *Done (`xdo doctor` came with step 7).* **E8**: mismatch detection and prompts.
 7. *Done.* **E10**: the display and the remaining commands, including `xdo doctor` from E8.4.
-8. *Done, except E9.2.* **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
+8. *Done, except `--direct` (E9.2).* **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
 9. **E12.3**: real acceptance, then the full Dekai run. *Blocked:* on 2026-12-08 neither apollo nor the Mac
    answered ssh (port 22 timed out), and the installs in `docs/hosts.md` are still to do. The runbook is
    `docs/acceptance.md`.

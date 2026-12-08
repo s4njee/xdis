@@ -82,6 +82,12 @@ pub enum FromWorker {
     Heartbeat {
         busy: u32,
         load1: f64,
+        /// Bytes free for this session's scratch, and the filesystem's size (E9.2). Absent for a
+        /// worker without scratch; older workers never send them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch_free: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch_total: Option<u64>,
     },
     FingerprintChanged {
         fingerprint: Value,
@@ -151,8 +157,32 @@ mod tests {
             decode::<ToWorker>(r#"{"v":1,"type":"drain"}"#).unwrap(),
             ToWorker::Drain
         );
-        let line = encode(&FromWorker::Heartbeat { busy: 3, load1: 2.5 });
+        let line = encode(&FromWorker::Heartbeat {
+            busy: 3,
+            load1: 2.5,
+            scratch_free: None,
+            scratch_total: None,
+        });
         assert_eq!(line, r#"{"v":1,"type":"heartbeat","busy":3,"load1":2.5}"#);
+        let line = encode(&FromWorker::Heartbeat {
+            busy: 1,
+            load1: 0.5,
+            scratch_free: Some(10),
+            scratch_total: Some(100),
+        });
+        assert_eq!(
+            line,
+            r#"{"v":1,"type":"heartbeat","busy":1,"load1":0.5,"scratch_free":10,"scratch_total":100}"#
+        );
+        // A heartbeat from a worker that predates the fields.
+        let old: FromWorker = decode(r#"{"v":1,"type":"heartbeat","busy":0,"load1":0.0}"#).unwrap();
+        assert!(matches!(
+            old,
+            FromWorker::Heartbeat {
+                scratch_free: None,
+                ..
+            }
+        ));
     }
 
     #[test]

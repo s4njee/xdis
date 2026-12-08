@@ -96,7 +96,8 @@ impl XsRsTransport {
     }
 
     /// Copies the listed files (relative to `src`) to `dst`. Either side may be `host:path`.
-    fn run(&self, files: &[PathBuf], src: &str, dst: &str) -> Result<Run, String> {
+    /// `streams` sets `-j` (xs-rs splits one large file across that many streams).
+    fn run(&self, files: &[PathBuf], src: &str, dst: &str, streams: Option<u32>) -> Result<Run, String> {
         let generation = self.generation.load(Ordering::SeqCst);
         let batch = self.next_batch.fetch_add(1, Ordering::SeqCst);
         fs::create_dir_all(&self.tmp).map_err(|e| format!("create {}: {e}", self.tmp.display()))?;
@@ -118,6 +119,7 @@ impl XsRsTransport {
             .arg("--progress=json")
             .arg("-0")
             .arg(format!("--files-from={}", list_path.display()))
+            .args(streams.map(|n| format!("-j{n}")))
             .arg(src)
             .arg(dst)
             .stdin(Stdio::null())
@@ -189,13 +191,19 @@ impl XsRsTransport {
     pub fn send_files(&self, src_root: &Path, files: &[PathBuf], remote_dir: &str) -> Outcome {
         let src = format!("{}/", src_root.display());
         let dst = format!("{}:{}/", self.host, remote_dir.trim_end_matches('/'));
-        match self.run(files, &src, &dst) {
+        match self.run(files, &src, &dst, None) {
             Err(e) => Outcome::Failed(e),
             Ok(run) if run.cancelled => Outcome::Cancelled,
             Ok(run) if run.exit == Some(0) && run.complete => Outcome::Success,
             Ok(run) => Outcome::Failed(run.describe()),
         }
     }
+}
+
+/// Streams for a push whose largest file is `largest` bytes: 8 from [`LARGE_FILE`] up (E9.2), and
+/// otherwise xs-rs's default.
+fn push_streams(largest: u64) -> Option<u32> {
+    (largest >= crate::LARGE_FILE).then_some(8)
 }
 
 /// Every regular file under `dir`, relative to `base`.
@@ -240,7 +248,13 @@ impl Transport for XsRsTransport {
         }
         let src = format!("{}/", self.root.display());
         let dst = format!("{}:{scratch}/in/", self.host);
-        match self.run(&files, &src, &dst) {
+        let largest = files
+            .iter()
+            .filter_map(|f| fs::metadata(self.root.join(f)).ok())
+            .map(|m| m.len())
+            .max()
+            .unwrap_or(0);
+        match self.run(&files, &src, &dst, push_streams(largest)) {
             Err(e) => all(ids(), Outcome::Failed(e)),
             Ok(run) if run.cancelled => all(ids(), Outcome::Cancelled),
             Ok(run) if run.exit == Some(0) && run.complete => all(ids(), Outcome::Success),
@@ -256,7 +270,7 @@ impl Transport for XsRsTransport {
             .collect();
         let src = format!("{}:{scratch}/out/", self.host);
         let dst = format!("{}/", self.root.display());
-        match self.run(&files, &src, &dst) {
+        match self.run(&files, &src, &dst, None) {
             Err(e) => all(ids(), Outcome::Failed(e)),
             Ok(run) if run.cancelled => all(ids(), Outcome::Cancelled),
             Ok(run) if run.exit == Some(0) && run.complete => all(ids(), Outcome::Success),
@@ -271,5 +285,17 @@ impl Transport for XsRsTransport {
             // xs-rs exits 20 on SIGTERM and removes its temporary files on both hosts.
             let _ = killpg(Pid::from_raw(*pid as i32), Signal::SIGTERM);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_files_get_eight_streams() {
+        assert_eq!(push_streams(0), None);
+        assert_eq!(push_streams(crate::LARGE_FILE - 1), None);
+        assert_eq!(push_streams(crate::LARGE_FILE), Some(8));
     }
 }

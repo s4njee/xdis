@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 
 pub use xsrs::XsRsTransport;
 
+/// A file this large or larger is pushed with several xs-rs streams, and a whole-file job keeps
+/// at most `slots` of them in a worker's scratch (E9.2).
+pub const LARGE_FILE: u64 = 1 << 30;
+
 /// One task's directories, relative to the staging root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskDirs {

@@ -160,6 +160,19 @@ fn run_task(
     }
 }
 
+/// Bytes available to this user, and the size, of the filesystem holding `dir` (E9.2).
+/// `XDO_TEST_SCRATCH_SPACE_FILE` names a file holding "free total" to report instead.
+fn scratch_space(dir: &Path) -> Option<(u64, u64)> {
+    if let Some(path) = std::env::var_os("XDO_TEST_SCRATCH_SPACE_FILE") {
+        let text = fs::read_to_string(path).ok()?;
+        let mut numbers = text.split_whitespace().filter_map(|n| n.parse().ok());
+        return Some((numbers.next()?, numbers.next()?));
+    }
+    let st = nix::sys::statvfs::statvfs(dir).ok()?;
+    let block = st.fragment_size() as u64;
+    Some((st.blocks_available() as u64 * block, st.blocks() as u64 * block))
+}
+
 fn load1() -> f64 {
     fs::read_to_string("/proc/loadavg")
         .ok()
@@ -265,7 +278,8 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
     // Every task this session started, until `release`: its scratch directories.
     let mut known: HashMap<i64, Task> = HashMap::new();
     let mut draining = false;
-    let mut next_heartbeat = Instant::now() + Duration::from_secs(HEARTBEAT_SECS);
+    // The first heartbeat goes out at once: it tells the coordinator how much scratch space there is (E9.2).
+    let mut next_heartbeat = Instant::now();
     let stop_reason = loop {
         // Start queued tasks while slots are free.
         while !draining && running.len() < args.slots as usize {
@@ -297,7 +311,14 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
             Err(RecvTimeoutError::Timeout) => {
                 next_heartbeat = Instant::now() + Duration::from_secs(HEARTBEAT_SECS);
                 let busy = running.len() as u32;
-                if out.send(&FromWorker::Heartbeat { busy, load1: load1() }).is_err() {
+                let space = scratch.as_ref().and_then(|s| scratch_space(&s.session_dir));
+                let heartbeat = FromWorker::Heartbeat {
+                    busy,
+                    load1: load1(),
+                    scratch_free: space.map(|s| s.0),
+                    scratch_total: space.map(|s| s.1),
+                };
+                if out.send(&heartbeat).is_err() {
                     break "the coordinator's channel broke".into();
                 }
                 continue;
