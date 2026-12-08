@@ -35,10 +35,11 @@ use xdo_proto::{FromWorker, ToWorker, LOST_AFTER_SECS};
 use xdo_transport::{LocalTransport, Outcome, TaskDirs, Transport, XsRsTransport};
 use xdo_zip::{ChunkSpec, Classification, ExpectedPage};
 
+use crate::display::{self, Display, Meter, Snapshot, UnitRow, WorkerRow};
 use crate::fingerprint::Fingerprint;
 use crate::guard::{self, XDO_DIR};
 use crate::paths::is_archive;
-use crate::remote::{sh_quote, DeploySource, Ssh};
+use crate::remote::{DeploySource, Ssh};
 use crate::session::{Session, SessionEvent};
 
 mod mismatch;
@@ -91,6 +92,8 @@ pub struct Options {
     pub page_timeout: Duration,
     /// After the first Ctrl-C, how long to wait for tasks in flight before aborting (E7.4).
     pub drain_timeout: Duration,
+    /// Debug lines in the run log (E10.2).
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,11 +475,14 @@ enum Event {
         worker: usize,
         seq: u32,
         results: Vec<(i64, Outcome)>,
+        /// Bytes of the task directories, for the display.
+        bytes: u64,
     },
     Pulled {
         worker: usize,
         seq: u32,
         results: Vec<(i64, Outcome)>,
+        bytes: u64,
     },
     /// A line typed at a mismatch prompt, or `None` once stdin is closed (E8.3).
     Answer(Option<String>),
@@ -630,6 +636,10 @@ struct Worker {
     excluded: bool,
     /// Tasks that finished while the fingerprint awaited a decision (E8.5).
     held: Vec<InFlight>,
+    /// Pages encoded, and bytes pushed and pulled, for the display (E10.1).
+    pages: Meter,
+    pushed: Meter,
+    pulled: Meter,
 }
 
 impl Worker {
@@ -679,7 +689,7 @@ struct Driver<'a, W: Write> {
     ledger: &'a mut Ledger,
     opts: &'a Options,
     layout: Layout,
-    out: W,
+    out: Display<W>,
     events_tx: Sender<Event>,
     events: Receiver<Event>,
     workers: Vec<Worker>,
@@ -692,6 +702,8 @@ struct Driver<'a, W: Write> {
     summary: Summary,
     settled: usize,
     mismatch: mismatch::State,
+    /// Pages encoded by this invocation (E10.1).
+    pages_done: u64,
 }
 
 /// Runs (or resumes) `run` to the end. The caller holds the run lock, and installed `signals`
@@ -732,6 +744,23 @@ pub fn run(
     ledger.end_open_sessions(&run.id, "coordinator restarted")?;
     let workers = make_workers(opts, &layout)?;
     let mismatch = mismatch::State::load(ledger, &run.id)?;
+    let mut out = Display::new(out, display::Mode::from_env());
+    let log = opts.state_dir.join("logs").join(format!("{}.log", run.id));
+    match out.log_to(&log, opts.verbose) {
+        Ok(()) => out.log_line(
+            "INFO",
+            &format!(
+                "xdo {} ({}) run {}: {}",
+                env!("CARGO_PKG_VERSION"),
+                env!("XDO_GIT_REV"),
+                run.id,
+                opts.input.display()
+            ),
+        ),
+        Err(e) => {
+            let _ = writeln!(out, "Cannot write the run log {}: {e}", log.display());
+        }
+    }
     let mut driver = Driver {
         ledger,
         opts,
@@ -748,6 +777,7 @@ pub fn run(
         summary: Summary::default(),
         settled: 0,
         mismatch,
+        pages_done: 0,
     };
     driver.reconcile(&discovered.candidates)?;
     let mut signals = signals;
@@ -846,6 +876,9 @@ fn make_workers(opts: &Options, layout: &Layout) -> anyhow::Result<Vec<Worker>> 
             approved: false,
             excluded: false,
             held: Vec::new(),
+            pages: Meter::default(),
+            pushed: Meter::default(),
+            pulled: Meter::default(),
         });
     }
     Ok(workers)
@@ -859,21 +892,10 @@ fn connect_remote(
     session_id: &str,
     slots: Option<usize>,
     cancel: &CancelToken,
-    on_event: impl Fn(SessionEvent) + Send + 'static,
+    on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
 ) -> Result<Connected, String> {
     let deployed = crate::remote::deploy(&r.ssh, &r.xs, &r.scratch, &r.deploy, cancel)?;
-    let mut script = format!(
-        "exec {} worker --stdio --scratch {}",
-        sh_quote(&deployed.exe),
-        sh_quote(&deployed.scratch)
-    );
-    if let Some(n) = slots {
-        script.push_str(&format!(" --slots {n}"));
-    }
-    script.push_str(&format!(
-        " --xs-rs {}",
-        crate::remote::sh_path(&r.xs.remote_xs_rs)
-    ));
+    let script = crate::remote::worker_script(&deployed, slots, &r.xs.remote_xs_rs);
     let session = Session::spawn(r.ssh.command(&script), name, run_id, session_id, on_event)
         .map_err(|e| format!("start {}: {e}", r.ssh.program.display()))?;
     Ok(Connected {
@@ -1002,6 +1024,78 @@ impl<W: Write> Driver<'_, W> {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => unreachable!("the driver holds a sender"),
             }
+            if self.out.due(Instant::now()) {
+                let snapshot = self.snapshot();
+                self.out.status(&snapshot);
+            }
+        }
+    }
+
+    /// What the display shows (E10.1).
+    fn snapshot(&mut self) -> Snapshot {
+        let now = Instant::now();
+        let workers = self
+            .workers
+            .iter_mut()
+            .map(|w| {
+                let state = if w.excluded {
+                    "excluded"
+                } else if w.connecting.is_some() {
+                    "connecting"
+                } else if w.session.is_none() {
+                    "lost, retrying"
+                } else if w.fingerprint.is_some() && !w.approved {
+                    "waiting for an answer"
+                } else if w.session.as_ref().is_some_and(|s| s.slots.is_none()) {
+                    "starting"
+                } else {
+                    ""
+                };
+                let remote = w.remote.is_some();
+                WorkerRow {
+                    name: w.name.clone(),
+                    state: state.to_string(),
+                    busy: w.in_flight.len(),
+                    slots: w.slots,
+                    pages_per_min: w.pages.per_sec(now) * 60.0,
+                    push_rate: remote.then(|| w.pushed.per_sec(now)),
+                    pull_rate: remote.then(|| w.pulled.per_sec(now)),
+                }
+            })
+            .collect();
+        let mut open: Vec<&OpenUnit> = self.open.values().collect();
+        open.sort_by_key(|u| u.record.ordinal);
+        let units = open
+            .into_iter()
+            .map(|u| UnitRow {
+                name: u.record.path.file_name().map_or_else(
+                    || u.record.path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                ),
+                phase: match u.phase {
+                    _ if u.awaiting_mixed => "waiting",
+                    Phase::Planning => "planning",
+                    Phase::Encoding => "encoding",
+                    Phase::Packing => "packing",
+                },
+                done: u.chunks.len().saturating_sub(u.remaining),
+                total: u.chunks.len(),
+            })
+            .collect();
+        Snapshot {
+            state: match self.mode {
+                Mode::Running => "Running",
+                Mode::Draining { .. } => "Draining (Ctrl-C again aborts)",
+            },
+            units_total: self.summary.units,
+            units_settled: self.settled + self.summary.already_settled,
+            units_failed: self.summary.failed,
+            pages_done: self.pages_done,
+            bytes_before: self.summary.bytes_before,
+            bytes_after: self.summary.bytes_after,
+            workers,
+            units,
+            questions: self.waiting(),
         }
     }
 
@@ -1482,6 +1576,10 @@ impl<W: Write> Driver<'_, W> {
         else {
             bail!("task {task_id} could not be leased");
         };
+        self.out.debug(format_args!(
+            "task {task_id} (unit {}, chunk {}) leased to {} (epoch {})",
+            next.unit, next.idx, worker.name, lease.epoch
+        ));
         worker.in_flight.insert(
             task_id,
             InFlight {
@@ -1543,8 +1641,13 @@ impl<W: Write> Driver<'_, W> {
         let transport = w.transport.clone();
         let scratch = w.scratch.clone().unwrap_or_default();
         let (tx, seq) = (self.events_tx.clone(), w.seq);
+        let root = self.layout.units_root();
         thread::spawn(move || {
             let ids: Vec<i64> = batch.iter().map(|(d, _)| d.task_id).collect();
+            let dirs: Vec<PathBuf> = batch
+                .iter()
+                .map(|(d, _)| root.join(if push { &d.input } else { &d.output }))
+                .collect();
             let results = panic::catch_unwind(AssertUnwindSafe(|| {
                 if push {
                     let dirs: Vec<TaskDirs> = batch.into_iter().map(|(d, _)| d).collect();
@@ -1557,17 +1660,20 @@ impl<W: Write> Driver<'_, W> {
                 let e = panic_message(&p);
                 ids.iter().map(|id| (*id, Outcome::Failed(e.clone()))).collect()
             });
+            let bytes = dirs.iter().map(|d| dir_bytes(d)).sum();
             let _ = tx.send(if push {
                 Event::Pushed {
                     worker: wi,
                     seq,
                     results,
+                    bytes,
                 }
             } else {
                 Event::Pulled {
                     worker: wi,
                     seq,
                     results,
+                    bytes,
                 }
             });
         });
@@ -1628,7 +1734,7 @@ impl<W: Write> Driver<'_, W> {
                     format!("push to {name}: {e}"),
                 )),
             };
-            self.on_task_result(f, result)?;
+            self.on_task_result(f, wi, result)?;
         }
         Ok(())
     }
@@ -1675,6 +1781,10 @@ impl<W: Write> Driver<'_, W> {
                 if w.seq != seq {
                     return Ok(());
                 }
+                if let SessionEvent::Stderr(line) = &event {
+                    let _ = writeln!(self.out, "[{}] {line}", w.name);
+                    return Ok(());
+                }
                 if w.session.is_none() {
                     if w.connecting.is_some() {
                         w.early.push(event);
@@ -1684,6 +1794,7 @@ impl<W: Write> Driver<'_, W> {
                 match event {
                     SessionEvent::Message(msg) => self.on_message(worker, msg),
                     SessionEvent::Gone(reason) => self.lose_worker(worker, &reason),
+                    SessionEvent::Stderr(_) => Ok(()),
                 }
             }
             Event::Connected { worker, seq, result } => {
@@ -1692,15 +1803,34 @@ impl<W: Write> Driver<'_, W> {
                 }
                 self.on_connected(worker, result)
             }
-            Event::Pushed { worker, seq, results } => {
+            Event::Pushed {
+                worker,
+                seq,
+                results,
+                bytes,
+            } => {
                 if self.workers[worker].seq != seq || self.workers[worker].session.is_none() {
                     return Ok(());
                 }
+                if results.iter().any(|(_, o)| matches!(o, Outcome::Success)) {
+                    self.workers[worker].pushed.add(Instant::now(), bytes);
+                }
                 self.on_pushed(worker, results)
             }
-            Event::Pulled { worker, seq, results } => {
+            Event::Pulled {
+                worker,
+                seq,
+                results,
+                bytes,
+            } => {
                 if self.workers[worker].seq != seq || self.workers[worker].session.is_none() {
                     return Ok(());
+                }
+                if results
+                    .iter()
+                    .any(|(_, o)| matches!(o, Outcome::Success | Outcome::Unknown(_)))
+                {
+                    self.workers[worker].pulled.add(Instant::now(), bytes);
                 }
                 self.on_pulled(worker, results)
             }
@@ -1775,8 +1905,11 @@ impl<W: Write> Driver<'_, W> {
                                 task_ids: vec![task_id],
                             });
                             let e = format!("the worker's manifest is unreadable: {e}");
-                            return self
-                                .on_task_result(f, Err(TaskError::failed(FailureClass::Transient, e)));
+                            return self.on_task_result(
+                                f,
+                                wi,
+                                Err(TaskError::failed(FailureClass::Transient, e)),
+                            );
                         }
                     }
                 }
@@ -1823,7 +1956,7 @@ impl<W: Write> Driver<'_, W> {
                     }
                     None => Err(TaskError::failed(failure_class(&class), error)),
                 };
-                self.on_task_result(f, result)?;
+                self.on_task_result(f, wi, result)?;
             }
             FromWorker::FingerprintChanged { fingerprint } => {
                 return self.on_fingerprint(wi, &fingerprint, true);
@@ -1879,9 +2012,24 @@ impl<W: Write> Driver<'_, W> {
 
     /// A task's lease ended with a result from its worker. A local worker wrote straight into
     /// `incoming/`; a remote one's output was pulled there first (E4).
-    fn on_task_result(&mut self, f: InFlight, result: Result<(), TaskError>) -> anyhow::Result<()> {
+    /// Worker `wi` ran it.
+    fn on_task_result(
+        &mut self,
+        f: InFlight,
+        wi: usize,
+        result: Result<(), TaskError>,
+    ) -> anyhow::Result<()> {
         let (id, idx, lease) = (f.unit, f.idx, f.lease);
         let fingerprint = f.fingerprint.clone();
+        self.out.debug(format_args!(
+            "task {} (unit {id}, chunk {idx}) from {}: {}",
+            lease.task_id,
+            self.workers[wi].name,
+            match &result {
+                Ok(()) => "finished".to_string(),
+                Err(e) => format!("{e:?}"),
+            }
+        ));
         if result.is_ok() {
             self.ledger.advance(lease, TaskState::Verifying)?;
         }
@@ -1903,6 +2051,9 @@ impl<W: Write> Driver<'_, W> {
                 self.ledger
                     .end_attempt(lease, &done_with(&manifest, fingerprint))?;
                 unit.remaining -= 1;
+                let pages = unit.chunks[i].pages.len() as u64;
+                self.pages_done += pages;
+                self.workers[wi].pages.add(Instant::now(), pages);
             }
             Err(TaskError::Cancelled) => {
                 remove_dir(&incoming)?;
@@ -2279,19 +2430,21 @@ pub fn skip_text(reason: SkipReason) -> &'static str {
     }
 }
 
-pub fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+pub use crate::display::human_bytes;
+
+/// Bytes of the files under `dir` (0 if it is gone).
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_bytes(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// The closing summary lines.

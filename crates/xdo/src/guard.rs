@@ -44,6 +44,15 @@ pub fn lock(root: &Path) -> anyhow::Result<RunLock> {
     }
 }
 
+/// True while an xdo run holds the lock for `root`. Creates nothing.
+pub fn is_locked(root: &Path) -> bool {
+    let path = root.join(XDO_DIR).join("lock");
+    match File::options().write(true).open(&path) {
+        Ok(file) => matches!(file.try_lock(), Err(TryLockError::WouldBlock)),
+        Err(_) => false,
+    }
+}
+
 /// The process ids of running `czbtoavif` processes that may be working on `root`: one of their
 /// arguments, resolved against their working directory, contains `root` or lies inside it. A
 /// process whose arguments cannot be read counts. Empty where there is no `/proc`.

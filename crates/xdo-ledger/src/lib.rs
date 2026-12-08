@@ -28,6 +28,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 pub use fingerprints::{Decision, MixedPolicy};
 pub use intents::CommitIntent;
 pub use runs::{OpenedRun, RunRecord, RunSpec, RunSummary};
+pub use sessions::SessionRecord;
 pub use stamp::FileStamp;
 pub use states::{ErrorClass, ParseStateError, RunState, SkipReason, TaskState, UnitState, Verdict};
 pub use tasks::{AttemptEnd, Lease, NewTask, NewUnit};

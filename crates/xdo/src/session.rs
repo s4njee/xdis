@@ -18,6 +18,8 @@ use xdo_proto::{decode, encode, FromWorker, ToWorker, PROTOCOL_VERSION};
 #[derive(Debug)]
 pub enum SessionEvent {
     Message(FromWorker),
+    /// A line the worker wrote on stderr.
+    Stderr(String),
     /// The channel closed or broke; nothing more will arrive.
     Gone(String),
 }
@@ -52,8 +54,10 @@ impl Session {
         worker: &str,
         run_id: &str,
         session_id: &str,
-        on_event: impl Fn(SessionEvent) + Send + 'static,
+        on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> io::Result<Session> {
+        let on_event = std::sync::Arc::new(on_event);
+        let on_stderr = on_event.clone();
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -82,10 +86,9 @@ impl Session {
             }
             on_event(SessionEvent::Gone(reason));
         });
-        let prefix = format!("[{worker}] ");
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("{prefix}{line}");
+                on_stderr(SessionEvent::Stderr(line));
             }
         });
         let mut session = Session {

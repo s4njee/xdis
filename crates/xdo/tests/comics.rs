@@ -1420,3 +1420,246 @@ fn a_fingerprint_change_mid_run_is_noticed() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_all_converted(&env, 4, 6);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Display, logs and commands (plan.md E10)
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// The run ID from "Started run …." or "Resuming run …".
+fn run_id(err: &str) -> String {
+    let at = err
+        .find("Started run ")
+        .map(|i| i + "Started run ".len())
+        .or_else(|| err.find("Resuming run ").map(|i| i + "Resuming run ".len()))
+        .expect("a run line");
+    err[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
+#[test]
+fn a_pipe_gets_summary_lines_and_the_run_log_keeps_everything() {
+    let env = Env::new();
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    let out = env.xdo(
+        &[
+            "run",
+            "comics-avif",
+            "library",
+            "--in-place",
+            "--chunk-pages",
+            "2",
+            "-v",
+        ],
+        &[("XDO_STATUS_INTERVAL", "0.05"), SLOW[0]],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("Running: "), "{err}");
+    assert!(err.contains(" archives (0 failed), "), "{err}");
+    assert!(!err.contains('\x1b'), "escape codes on a pipe: {err:?}");
+    let id = run_id(&err);
+    let log = std::fs::read_to_string(env.path().join("state/logs").join(format!("{id}.log"))).unwrap();
+    assert!(
+        log.contains(&format!("INFO  xdo {} (", env!("CARGO_PKG_VERSION"))),
+        "{log}"
+    );
+    assert!(log.contains("INFO  [3/3] converted Book"), "{log}");
+    assert!(
+        log.contains("DEBUG task ") && log.contains(" leased to local"),
+        "{log}"
+    );
+    assert!(log.contains("finished"), "{log}");
+}
+
+#[test]
+fn the_live_display_is_drawn_below_the_log_lines_and_erased() {
+    let env = Env::new();
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    let out = env.xdo(
+        &[
+            "run",
+            "comics-avif",
+            "library",
+            "--in-place",
+            "--chunk-pages",
+            "2",
+        ],
+        &[("XDO_DISPLAY", "live"), ("COLUMNS", "80"), SLOW[0]],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("pages/min\x1b[K\n"), "{err:?}");
+    assert!(err.contains("converted: "), "{err:?}");
+    assert!(err.contains("encoding  Book "), "{err:?}");
+    assert!(err.contains("\x1b[J[1/3] converted Book"), "{err:?}");
+    // The block is erased before the closing summary.
+    let tail = &err[err.rfind("3 archives: 3 converted").unwrap()..];
+    assert!(!tail.contains('\x1b'), "{tail:?}");
+    for line in err.split(['\n', '\x1b']) {
+        assert!(line.chars().count() <= 80, "{line:?}");
+    }
+}
+
+#[test]
+fn status_reports_a_run_while_it_runs_and_after() {
+    let env = Env::new();
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    write_zip(
+        &env.lib().join("Broken.cbz"),
+        &[("001.jpg", b"BADPAGE", CompressionMethod::Stored)],
+    );
+    let log = env.path().join("encodes.log");
+    let vars = [
+        ("XDO_FAKE_LOG", log.to_str().unwrap()),
+        ("XDO_FAKE_FAIL", "1"),
+        ("XDO_FAKE_SLEEP", "0.3"),
+    ];
+    let child = env.start(
+        &[
+            "run",
+            "comics-avif",
+            "library",
+            "--in-place",
+            "--chunk-pages",
+            "2",
+        ],
+        &vars,
+    );
+    while encodes(&log) < 2 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let during = env.xdo(&["status"], &[]);
+    let text = stdout(&during);
+    assert_eq!(during.status.code(), Some(0), "{}", stderr(&during));
+    assert!(text.contains("(active, running now), comics-avif"), "{text}");
+    assert!(text.contains("Archives: "), "{text}");
+    assert!(text.contains("Workers:\n  local: "), "{text}");
+    assert!(text.contains("(baseline)"), "{text}");
+    let (code, err, _) = finish(child);
+    assert_eq!(code, Some(1), "{err}");
+
+    let id = run_id(&err);
+    let after = env.xdo(&["status", &id], &[]);
+    let text = stdout(&after);
+    assert!(
+        text.contains(&format!("Run {id} (active), comics-avif")),
+        "{text}"
+    );
+    assert!(text.contains("Archives: 4/4 (1 failed)"), "{text}");
+    assert!(text.contains("Converted: "), "{text}");
+    assert!(
+        text.contains("Failed archives:\n") && text.contains("Broken.cbz: "),
+        "{text}"
+    );
+    assert!(text.contains("last session ended"), "{text}");
+
+    let missing = env.xdo(&["status", "20990101-00000000"], &[]);
+    assert_eq!(missing.status.code(), Some(1));
+}
+
+#[test]
+fn clean_removes_staging_and_scratch_of_an_abandoned_run() {
+    let Some(env) = remote_env() else { return };
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    write_zip(
+        &env.lib().join("Broken.cbz"),
+        &[("001.jpg", b"BADPAGE", CompressionMethod::Stored)],
+    );
+    let (k, v) = ssh_vars(&env);
+    let out = env.xdo(
+        &[
+            "run",
+            "comics-avif",
+            "library",
+            "--in-place",
+            "--chunk-pages",
+            "2",
+        ],
+        &[(k, &v), ("XDO_FAKE_FAIL", "1"), SLOW[0]],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let id = run_id(&err);
+    let staging = env.lib().join(".xdo/runs").join(&id);
+    let scratch = env.path().join("remote").join(&id);
+    assert!(staging.is_dir(), "{err}");
+    assert!(scratch.is_dir(), "{err}");
+
+    let refused = env.xdo(&["clean", &id, "--yes"], &[(k, &v)]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(stderr(&refused).contains("still active"), "{}", stderr(&refused));
+    let no_tty = env.xdo(&["clean", &id, "--abandon"], &[(k, &v)]);
+    assert_eq!(no_tty.status.code(), Some(1));
+    assert!(stderr(&no_tty).contains("pass --yes"), "{}", stderr(&no_tty));
+    assert!(staging.is_dir());
+
+    let cleaned = env.xdo(&["clean", &id, "--yes", "--abandon"], &[(k, &v)]);
+    let err = stderr(&cleaned);
+    assert_eq!(cleaned.status.code(), Some(0), "{err}");
+    assert!(err.contains(&format!("Abandoned run {id}.")), "{err}");
+    assert!(!staging.exists(), "{err}");
+    assert!(!scratch.exists(), "{err}");
+    let runs = stdout(&env.xdo(&["runs"], &[]));
+    assert!(runs.contains(&format!("{id}  abandoned")), "{runs}");
+    // The converted archives stay converted.
+    for i in 0..3 {
+        let names: Vec<String> = members(&env.lib().join(format!("Book {i}.cbz")))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with(".avif")), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".jpg")), "{names:?}");
+    }
+}
+
+#[test]
+fn doctor_reaches_every_worker_and_shows_how_they_differ() {
+    let Some(env) = remote_env_exporting(&[("XDO_FAKE_VERSION", "2.0.0")]) else {
+        return;
+    };
+    let (k, v) = ssh_vars(&env);
+    let out = env.xdo(&["doctor"], &[(k, &v)]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(text.contains("Worker local:\n  fingerprint "), "{text}");
+    assert!(text.contains("Worker far:\n"), "{text}");
+    assert!(text.contains("tool.avifenc.version"), "{text}");
+    assert!(text.contains("push and pull of 64 KiB: "), "{text}");
+    assert!(text.contains("Compared with local ("), "{text}");
+    assert!(
+        text.contains("far: differs; a run asks first, or accepts it with --accept-mismatch "),
+        "{text}"
+    );
+    // Nothing is left in the worker's scratch but its xdo.
+    let left: Vec<_> = std::fs::read_dir(env.path().join("remote"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "bin")
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // One worker only; and one that cannot be used fails the check.
+    let only = env.xdo(&["doctor", "--worker", "local"], &[(k, &v)]);
+    assert_eq!(only.status.code(), Some(0));
+    assert!(!stdout(&only).contains("Worker far"));
+    let env = remote_env_exporting(&[("XDO_TOOL_AVIFENC", "/nonexistent/avifenc")]).unwrap();
+    let (k, v) = ssh_vars(&env);
+    let out = env.xdo(&["doctor"], &[(k, &v)]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("far: cannot be used"), "{text}");
+}

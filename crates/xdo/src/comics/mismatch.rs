@@ -199,7 +199,7 @@ impl<W: Write> Driver<'_, W> {
     fn approve(&mut self, wi: usize) -> anyhow::Result<()> {
         self.workers[wi].approved = true;
         for f in std::mem::take(&mut self.workers[wi].held) {
-            self.on_task_result(f, Ok(()))?;
+            self.on_task_result(f, wi, Ok(()))?;
         }
         Ok(())
     }
@@ -255,7 +255,7 @@ impl<W: Write> Driver<'_, W> {
             self.workers[wi].held.push(f);
             return Ok(());
         }
-        self.on_task_result(f, result)
+        self.on_task_result(f, wi, result)
     }
 
     /// True if worker `wi` produces the baseline's bytes (or there is no baseline yet).
@@ -405,6 +405,11 @@ impl<W: Write> Driver<'_, W> {
             }
             let _ = tx.send(Event::Answer(None));
         });
+    }
+
+    /// Questions asked or waiting to be (E10.1).
+    pub(super) fn waiting(&self) -> usize {
+        self.mismatch.questions.len() + usize::from(self.mismatch.asking.is_some())
     }
 
     /// A line typed at the prompt, or `None` when stdin closed. Lines typed ahead wait for the

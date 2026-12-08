@@ -723,7 +723,7 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** steps 1–6 are implemented, except for the manual host setup (E0.2, E0.3), which
+**Status (2026-12-08):** steps 1–7 are implemented, except for the manual host setup (E0.2, E0.3), which
 waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01), and the parts of step 5 that need a
 second host (listed in the step 5 notes). `scripts/check.sh` passes.
 
@@ -811,6 +811,29 @@ Step 6 notes:
 - The end-to-end tests are in `crates/xdo/tests/comics.rs` ("Mismatch detection"); the fake avifenc reads
   `XDO_FAKE_VERSION`, `XDO_FAKE_VERSION_FILE` and `XDO_FAKE_PREFIX`.
 
+Step 7 notes:
+- The display is `crates/xdo/src/display.rs`. Every line the coordinator prints goes through `Display`, which
+  erases the live block, writes the line, and lets the main loop redraw the block from a `Snapshot` at most
+  every 200 ms. The block stays away while a prompt waits for its answer. The width comes from `COLUMNS`
+  (default 100): reading the terminal size needs an ioctl, and unsafe code is forbidden. `XDO_DISPLAY=live` or
+  `lines` overrides the terminal check, and `XDO_STATUS_INTERVAL` sets the summary-line interval (default 10 s).
+  The run state shows Running or Draining; an abort is immediate, so it has no row of its own.
+- Unit rows count tasks (chunks), not pages: the coordinator learns that a chunk finished, not each page.
+- The run log is `<state dir>/logs/<run>.log` (beside `xdo.db`): every displayed line with a UTC timestamp, a
+  header with xdo's version and git revision, and with `-v` a line per lease and per task result. It is written
+  directly rather than with `tracing`, which would have added a dependency for the same file. Worker stderr comes
+  back as a session event and is shown with a `[name]` prefix.
+- `xdo status [RUN]` reads the ledger read-only. It reports "running now" when the tree's run lock is held,
+  units and tasks by state, bytes converted, each worker's sessions, done tasks and fingerprint decision, and the
+  failed archives.
+- `xdo doctor [--worker NAME]` (`crates/xdo/src/doctor.rs`) starts a session on every worker, deploying to ssh
+  workers as a run does, and prints each fingerprint. It compares them with the first worker that answered, and
+  sends 64 KiB to each ssh worker and back through xs-rs. It exits 1 if a worker cannot be reached or used, or
+  if a probe fails.
+- `xdo clean RUN` asks first (`--yes` skips the question, and is required without a terminal). It refuses while
+  the run lock is held, and an active run needs `--abandon`. It removes `<root>/.xdo/runs/RUN` and
+  `<scratch>/RUN` on every ssh worker in the config.
+
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
    - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
@@ -824,8 +847,8 @@ Step 6 notes:
 4. *Done.* **E6** (commit intents) and **E1.3** (reconcile), with fault injection.
 5. *Done, except what needs a second host.* **E4.2–E4.4** (XsRsTransport), after XDO-01 and XDO-02 land in
    xsyncv4, then **E11** (self-deploy) and **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
-6. *Done, except `xdo doctor` (moved to step 7).* **E8**: mismatch detection and prompts.
-7. **E10**: the display and the remaining commands.
+6. *Done (`xdo doctor` came with step 7).* **E8**: mismatch detection and prompts.
+7. *Done.* **E10**: the display and the remaining commands, including `xdo doctor` from E8.4.
 8. **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
 9. **E12.3**: real acceptance, then the full Dekai run.
 

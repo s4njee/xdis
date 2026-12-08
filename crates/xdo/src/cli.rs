@@ -1,4 +1,5 @@
-//! The `xdo` command line. Commands that exist so far: `run comics-avif` and `runs`.
+//! The `xdo` command line (plan.md E10.3): `run comics-avif`, `runs`, `status`, `doctor` and
+//! `clean`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Context};
 use clap::{ArgGroup, Args, Parser, Subcommand};
-use xdo_ledger::{format_utc_ms, Ledger, RunSpec, RunSummary, UnitState};
+use xdo_ledger::{format_utc_ms, Ledger, RunRecord, RunSpec, RunState, RunSummary, UnitState};
 
 use crate::comics;
 use crate::config::{Config, ConfigError, Slots, WorkerKind};
@@ -37,6 +38,9 @@ pub struct Cli {
     /// Ledger database [default: $XDG_STATE_HOME/xdo/xdo.db]
     #[arg(long, global = true, env = "XDO_DB", value_name = "FILE")]
     db: Option<PathBuf>,
+    /// Debug detail in the run log (~/.local/state/xdo/logs/RUN.log)
+    #[arg(short, long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -47,6 +51,24 @@ enum Command {
     Run(RunArgs),
     /// List recorded runs, newest first
     Runs,
+    /// Show a run's progress from the ledger, also while it runs [default: the newest active run]
+    Status { run: Option<String> },
+    /// Reach every worker: fingerprints, differences, and a push and pull over ssh
+    Doctor {
+        /// Check only this worker; repeat for several [default: every worker]
+        #[arg(long = "worker", value_name = "NAME")]
+        workers: Vec<String>,
+    },
+    /// Remove a finished or abandoned run's staging, and its scratch on ssh workers
+    Clean {
+        run: String,
+        /// Do not ask first
+        #[arg(long, short)]
+        yes: bool,
+        /// Abandon the run first if it is still active (its committed archives stay)
+        #[arg(long)]
+        abandon: bool,
+    },
     /// Run tasks for a coordinator over stdin and stdout (started by xdo itself)
     #[command(hide = true)]
     Worker(WorkerCmd),
@@ -166,8 +188,11 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
     match cli.command {
         Command::Run(RunArgs {
             job: Job::ComicsAvif(args),
-        }) => comics_avif(&config, &db, args),
+        }) => comics_avif(&config, &db, args, cli.verbose),
         Command::Runs => runs(&db),
+        Command::Status { run } => status(&db, run.as_deref()),
+        Command::Doctor { workers } => doctor(&config, &db, &workers),
+        Command::Clean { run, yes, abandon } => clean(&config, &db, &run, yes, abandon),
         Command::Worker(_) => unreachable!("handled above"),
     }
 }
@@ -232,7 +257,7 @@ fn worker_specs(
     Ok(specs)
 }
 
-fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Result<u8> {
+fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs, verbose: bool) -> anyhow::Result<u8> {
     let input = args
         .input
         .canonicalize()
@@ -283,6 +308,7 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Resu
         ignore_czbtoavif: args.ignore_czbtoavif,
         page_timeout: std::time::Duration::from_secs(args.page_timeout.max(1)),
         drain_timeout: std::time::Duration::from_secs(args.drain_timeout),
+        verbose,
     };
     // Before the lock, so that a Ctrl-C from the moment the lock exists is a drain, not a kill.
     let signals =
@@ -354,6 +380,257 @@ fn runs(db: &Path) -> anyhow::Result<u8> {
     let mut out = std::io::stdout().lock();
     write_runs_table(&mut out, &summaries)?;
     Ok(exit::OK)
+}
+
+/// The run `id`, or the newest active run, or the newest run.
+fn pick_run<'a>(summaries: &'a [RunSummary], id: Option<&str>) -> anyhow::Result<&'a RunSummary> {
+    match id {
+        Some(id) => summaries
+            .iter()
+            .find(|s| s.run.id == id)
+            .with_context(|| format!("no run {id} in the ledger (see xdo runs)")),
+        None => summaries
+            .iter()
+            .find(|s| s.run.state == RunState::Active)
+            .or_else(|| summaries.first())
+            .context("no runs recorded"),
+    }
+}
+
+/// The folder that holds a run's `.xdo/`.
+fn run_root(run: &RunRecord) -> PathBuf {
+    if run.input.is_dir() || !is_archive(&run.input) {
+        run.input.clone()
+    } else {
+        run.input
+            .parent()
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
+    }
+}
+
+fn status(db: &Path, id: Option<&str>) -> anyhow::Result<u8> {
+    if !db.exists() {
+        println!("No runs recorded ({} does not exist yet).", db.display());
+        return Ok(exit::OK);
+    }
+    let ledger = Ledger::open_read_only(db)?;
+    let summaries = ledger.list_runs()?;
+    let s = pick_run(&summaries, id)?;
+    let mut out = std::io::stdout().lock();
+    write_status(&mut out, &ledger, s)?;
+    Ok(exit::OK)
+}
+
+fn write_status(out: &mut impl Write, ledger: &Ledger, s: &RunSummary) -> anyhow::Result<()> {
+    let run = &s.run;
+    let root = run_root(run);
+    let running = guard::is_locked(&root);
+    writeln!(
+        out,
+        "Run {} ({}{}), {}",
+        run.id,
+        run.state,
+        if running { ", running now" } else { "" },
+        run.job
+    )?;
+    writeln!(out, "  input:   {}", run.input.display())?;
+    writeln!(
+        out,
+        "  output:  {}",
+        run.output
+            .as_ref()
+            .map_or_else(|| "(in place)".to_string(), |o| o.display().to_string())
+    )?;
+    writeln!(
+        out,
+        "  started: {}   updated: {}",
+        format_utc_ms(run.created_at_ms),
+        format_utc_ms(run.updated_at_ms)
+    )?;
+    let states: Vec<String> = s
+        .units
+        .iter()
+        .filter(|(_, n)| **n > 0)
+        .map(|(state, n)| format!("{n} {state}"))
+        .collect();
+    writeln!(out, "Archives: {}: {}", units_cell(s), states.join(", "))?;
+    let tasks = ledger.task_counts(&run.id)?;
+    if !tasks.is_empty() {
+        let states: Vec<String> = tasks.iter().map(|(state, n)| format!("{n} {state}")).collect();
+        writeln!(out, "Tasks: {}", states.join(", "))?;
+    }
+    let units = ledger.units(&run.id)?;
+    let (before, after) = units
+        .iter()
+        .filter(|u| u.state == UnitState::Committed)
+        .fold((0, 0), |(b, a), u| {
+            (b + u.bytes_before.unwrap_or(0), a + u.bytes_after.unwrap_or(0))
+        });
+    if before > 0 {
+        writeln!(
+            out,
+            "Converted: {} → {} ({:.1}%)",
+            comics::human_bytes(before),
+            comics::human_bytes(after),
+            after as f64 * 100.0 / before as f64
+        )?;
+    }
+    let done = ledger.done_by_worker(&run.id)?;
+    let sessions = ledger.sessions(&run.id)?;
+    let mut names: Vec<&str> = sessions.iter().map(|s| s.worker.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    if !names.is_empty() {
+        writeln!(out, "Workers:")?;
+        let baseline = ledger
+            .baseline(&run.id)?
+            .and_then(|j| crate::fingerprint::Fingerprint::from_str_json(&j))
+            .map(|f| f.id);
+        for name in names {
+            let mine: Vec<_> = sessions.iter().filter(|s| s.worker == name).collect();
+            let last = mine.last().expect("one at least");
+            let state = match (&last.ended_at_ms, &last.end_reason) {
+                (None, _) if running => "connected".to_string(),
+                (None, _) => "no session".to_string(),
+                (Some(at), reason) => format!(
+                    "last session ended {} ({})",
+                    format_utc_ms(*at),
+                    reason.as_deref().unwrap_or("?")
+                ),
+            };
+            let fp = match &last.fingerprint_id {
+                Some(id) if Some(id) == baseline.as_ref() => format!(", fingerprint {id} (baseline)"),
+                Some(id) => match ledger.approval(&run.id, id)? {
+                    Some(d) => format!(", fingerprint {id} ({})", d.as_str()),
+                    None => format!(", fingerprint {id} (not decided)"),
+                },
+                None => String::new(),
+            };
+            writeln!(
+                out,
+                "  {name}: {} tasks done, {} sessions, {state}{fp}",
+                done.get(name).copied().unwrap_or(0),
+                mine.len()
+            )?;
+        }
+    }
+    let failed: Vec<_> = units.iter().filter(|u| u.state == UnitState::Failed).collect();
+    if !failed.is_empty() {
+        writeln!(out, "Failed archives:")?;
+        for u in failed.iter().take(20) {
+            let error = u.error.as_deref().unwrap_or("").lines().next().unwrap_or("");
+            writeln!(out, "  {}: {error}", u.path.display())?;
+        }
+        if failed.len() > 20 {
+            writeln!(out, "  … and {} more", failed.len() - 20)?;
+        }
+        let log = root
+            .join(guard::XDO_DIR)
+            .join("runs")
+            .join(&run.id)
+            .join("errors.log");
+        if log.exists() {
+            writeln!(out, "Errors: {}", log.display())?;
+        }
+    }
+    Ok(())
+}
+
+fn doctor(config: &Config, db: &Path, only: &[String]) -> anyhow::Result<u8> {
+    let opts = crate::doctor::Options {
+        workers: worker_specs(config, only, None)?,
+        xs_rs: config.coordinator.xs_rs_path.resolve_local(),
+        state_dir: db.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+    };
+    let mut out = std::io::stdout().lock();
+    let ok = crate::doctor::run(&opts, &mut out)?;
+    Ok(if ok { exit::OK } else { exit::FAILED })
+}
+
+fn clean(config: &Config, db: &Path, id: &str, yes: bool, abandon: bool) -> anyhow::Result<u8> {
+    if !db.exists() {
+        bail!("no runs recorded ({} does not exist yet)", db.display());
+    }
+    let mut ledger = Ledger::open(db)?;
+    let run = ledger
+        .get_run(id)
+        .with_context(|| format!("no run {id} in the ledger (see xdo runs)"))?;
+    let root = run_root(&run);
+    if guard::is_locked(&root) {
+        bail!("an xdo run is working on {} now", root.display());
+    }
+    if run.state == RunState::Active && !abandon {
+        bail!(
+            "run {id} is still active: rerun it to finish it, or pass --abandon to give it up (its \
+             committed archives stay)"
+        );
+    }
+    let staging = root.join(guard::XDO_DIR).join("runs").join(id);
+    let remote: Vec<_> = config
+        .workers
+        .iter()
+        .filter_map(|w| match &w.kind {
+            WorkerKind::Ssh { host, scratch, .. } => {
+                Some((w.name.clone(), host.clone(), scratch.as_str().to_string()))
+            }
+            WorkerKind::Local => None,
+        })
+        .collect();
+    let mut what = vec![if staging.exists() {
+        format!("staging {}", staging.display())
+    } else {
+        format!("staging {} (already gone)", staging.display())
+    }];
+    for (name, host, scratch) in &remote {
+        what.push(format!("scratch {scratch}/{id} on {name} ({host})"));
+    }
+    if run.state == RunState::Active {
+        what.insert(0, format!("abandon run {id}"));
+    }
+    if !yes {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            bail!("pass --yes to clean without a terminal to confirm on");
+        }
+        eprintln!("This will:");
+        for w in &what {
+            eprintln!("  {w}");
+        }
+        eprint!("Go ahead? [y/N] ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            eprintln!("Nothing removed.");
+            return Ok(exit::FAILED);
+        }
+    }
+    if run.state == RunState::Active {
+        ledger.set_run_state(id, RunState::Abandoned)?;
+        eprintln!("Abandoned run {id}.");
+    }
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).with_context(|| format!("remove {}", staging.display()))?;
+        eprintln!("Removed {}.", staging.display());
+    }
+    let state_dir = db.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let mut code = exit::OK;
+    for (name, host, scratch) in remote {
+        let ssh = crate::remote::Ssh::new(&state_dir.join("ssh"), &name, &host)?;
+        let script = format!(
+            "rm -rf {}/{}",
+            crate::remote::sh_path(&scratch),
+            crate::remote::sh_quote(id)
+        );
+        match ssh.run(&script, &xdo_jobs::CancelToken::new()) {
+            Ok(_) => eprintln!("Removed {scratch}/{id} on {name}."),
+            Err(e) => {
+                eprintln!("Could not clean {name}: {e}");
+                code = exit::FAILED;
+            }
+        }
+        ssh.stop_master();
+    }
+    Ok(code)
 }
 
 fn units_cell(s: &RunSummary) -> String {
