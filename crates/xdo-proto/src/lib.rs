@@ -92,9 +92,43 @@ pub enum FromWorker {
     FingerprintChanged {
         fingerprint: Value,
     },
+    /// What the worker's machine is doing, every [`STATS_SECS`], for the live view.
+    Host(Box<HostStats>),
     Bye {
         reason: String,
     },
+}
+
+/// How often a worker reports [`HostStats`].
+pub const STATS_SECS: u64 = 1;
+
+/// One sample of a worker's machine. Rates and CPU use are averages since the previous sample.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostStats {
+    /// Busy percent of each logical CPU, 0-100, by CPU number.
+    pub cpus: Vec<u8>,
+    /// The CPUs the worker and its encoders may run on (its affinity).
+    #[serde(default)]
+    pub allowed: Vec<u16>,
+    /// The average clock of the CPUs, in MHz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mhz: Option<u32>,
+    /// The CPU package temperature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<f32>,
+    /// The 1, 5 and 15 minute load averages.
+    pub load: [f64; 3],
+    pub mem_total: u64,
+    pub mem_available: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+    /// Bytes per second over the network interfaces, loopback and virtual ones left out.
+    pub net_rx: u64,
+    pub net_tx: u64,
+    /// Bytes per second read from and written to the disks.
+    pub disk_read: u64,
+    pub disk_write: u64,
+    pub uptime_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -183,6 +217,30 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn host_stats_round_trip() {
+        let stats = HostStats {
+            cpus: vec![0, 50, 100],
+            allowed: vec![1, 2],
+            mhz: Some(4800),
+            temp_c: Some(71.5),
+            load: [1.0, 2.0, 3.0],
+            mem_total: 64,
+            mem_available: 32,
+            net_rx: 10,
+            ..HostStats::default()
+        };
+        let line = encode(&FromWorker::Host(Box::new(stats.clone())));
+        assert!(
+            line.starts_with(r#"{"v":1,"type":"host","cpus":[0,50,100],"#),
+            "{line}"
+        );
+        assert_eq!(
+            decode::<FromWorker>(&line).unwrap(),
+            FromWorker::Host(Box::new(stats))
+        );
     }
 
     #[test]

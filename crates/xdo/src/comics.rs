@@ -866,6 +866,9 @@ struct Worker {
     unreported: u64,
     /// A push is held back for space; the operator has been told.
     waiting_for_space: bool,
+    /// The worker's machine, from its last sample, and its CPU use over the last samples.
+    host: Option<xdo_proto::HostStats>,
+    cpu_history: VecDeque<u8>,
 }
 
 impl Worker {
@@ -941,6 +944,10 @@ struct Driver<'a, W: Write> {
     mismatch: mismatch::State,
     /// Pages encoded by this invocation (E10.1).
     pages_done: u64,
+    /// When this invocation started, and archives settled over the last 10 minutes, for the
+    /// elapsed time and the estimate of what is left.
+    started: Instant,
+    settles: Meter,
 }
 
 /// Runs (or resumes) `run` to the end. The caller holds the run lock, and installed `signals`
@@ -1051,6 +1058,8 @@ pub fn run(
         }),
         mismatch,
         pages_done: 0,
+        started: Instant::now(),
+        settles: Meter::new(Duration::from_secs(600)),
     };
     driver.reconcile(&discovered.candidates)?;
     *interrupts.lock().expect("interrupts") = Some(driver.events_tx.clone());
@@ -1143,6 +1152,8 @@ fn make_workers(opts: &Options, layout: &Layout) -> anyhow::Result<Vec<Worker>> 
             pushing_bytes: 0,
             unreported: 0,
             waiting_for_space: false,
+            host: None,
+            cpu_history: VecDeque::new(),
         });
     }
     Ok(workers)
@@ -1336,6 +1347,11 @@ impl<W: Write> Driver<'_, W> {
                     pages_per_min: w.pages.per_sec(now) * 60.0,
                     push_rate: remote.then(|| w.pushed.per_sec(now)),
                     pull_rate: remote.then(|| w.pulled.per_sec(now)),
+                    host: w.host.clone().map(|stats| display::HostRow {
+                        stats,
+                        history: w.cpu_history.iter().copied().collect(),
+                        cpu: w.fingerprint.as_ref().and_then(|f| f.fields.get("cpu").cloned()),
+                    }),
                 }
             })
             .collect();
@@ -1373,7 +1389,22 @@ impl<W: Write> Driver<'_, W> {
             workers,
             units,
             questions: self.waiting(),
+            elapsed: now.duration_since(self.started),
+            eta: self.eta(now),
         }
+    }
+
+    /// What is left at the rate of the last 10 minutes, once there have been 2 of them.
+    fn eta(&mut self, now: Instant) -> Option<Duration> {
+        if now.duration_since(self.started) < Duration::from_secs(120) {
+            return None;
+        }
+        let rate = self.settles.per_sec(now);
+        let left = self
+            .summary
+            .units
+            .saturating_sub(self.settled + self.summary.already_settled);
+        (rate > 0.0).then(|| Duration::from_secs_f64(left as f64 / rate))
     }
 
     /// The soonest moment something time-based is due: a retry, a deadline, a worker restart, or
@@ -2320,6 +2351,15 @@ impl<W: Write> Driver<'_, W> {
                 w.unreported = w.pushing_bytes;
             }
             FromWorker::TaskProgress { .. } => {}
+            FromWorker::Host(stats) => {
+                let all: u64 = stats.cpus.iter().map(|&c| u64::from(c)).sum();
+                let average = all.checked_div(stats.cpus.len() as u64).unwrap_or(0) as u8;
+                if w.cpu_history.len() == display::HISTORY {
+                    w.cpu_history.pop_front();
+                }
+                w.cpu_history.push_back(average);
+                w.host = Some(*stats);
+            }
             FromWorker::Bye { reason } => {
                 if reason != "drained" {
                     let _ = writeln!(self.out, "Worker {} says goodbye: {reason}", w.name);
@@ -2714,6 +2754,7 @@ impl<W: Write> Driver<'_, W> {
     fn settle(&mut self, id: i64, path: &Path, end: UnitEnd) -> anyhow::Result<()> {
         self.ledger.settle_unit(id, &end)?;
         self.settled += 1;
+        self.settles.add(Instant::now(), 1);
         let progress = format!(
             "[{}/{}]",
             self.settled + self.summary.already_settled,

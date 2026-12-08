@@ -21,7 +21,7 @@ use signal_hook::iterator::Signals;
 use xdo_jobs::comics::{execute_chunk, Tools};
 use xdo_jobs::exec::ExecSpec;
 use xdo_jobs::{CancelToken, TaskError};
-use xdo_proto::{decode, encode, FromWorker, ToWorker, HEARTBEAT_SECS, PROTOCOL_VERSION};
+use xdo_proto::{decode, encode, FromWorker, ToWorker, HEARTBEAT_SECS, PROTOCOL_VERSION, STATS_SECS};
 
 /// How long a stopping worker waits for its tasks to return after cancelling them.
 const STOP_GRACE: Duration = Duration::from_millis(2500);
@@ -280,6 +280,9 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
     let mut draining = false;
     // The first heartbeat goes out at once: it tells the coordinator how much scratch space there is (E9.2).
     let mut next_heartbeat = Instant::now();
+    // Host samples for the live view, every STATS_SECS.
+    let mut host = crate::host::HostSampler::new("/");
+    let mut next_stats = Instant::now() + Duration::from_secs(STATS_SECS);
     let stop_reason = loop {
         // Start queued tasks while slots are free.
         while !draining && running.len() < args.slots as usize {
@@ -305,9 +308,20 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
         if draining && running.is_empty() && (scratch.is_none() || known.is_empty()) {
             break "drained".to_string();
         }
-        let timeout = next_heartbeat.saturating_duration_since(Instant::now());
+        let timeout = next_heartbeat
+            .min(next_stats)
+            .saturating_duration_since(Instant::now());
         let input = match rx.recv_timeout(timeout) {
             Ok(input) => input,
+            Err(RecvTimeoutError::Timeout) if Instant::now() < next_heartbeat => {
+                next_stats = Instant::now() + Duration::from_secs(STATS_SECS);
+                if let Some(stats) = host.sample() {
+                    if out.send(&FromWorker::Host(Box::new(stats))).is_err() {
+                        break "the coordinator's channel broke".into();
+                    }
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 next_heartbeat = Instant::now() + Duration::from_secs(HEARTBEAT_SECS);
                 let busy = running.len() as u32;

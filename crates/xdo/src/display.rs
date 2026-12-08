@@ -19,8 +19,6 @@ use xdo_ledger::{format_utc_ms, now_ms};
 const REDRAW_EVERY: Duration = Duration::from_millis(200);
 /// How often a summary line is printed when stderr is not a terminal.
 const SUMMARY_EVERY: Duration = Duration::from_secs(10);
-/// Open units shown in the live block; the rest are counted.
-const UNIT_ROWS: usize = 8;
 
 /// The run, as the display shows it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,6 +37,9 @@ pub struct Snapshot {
     pub units: Vec<UnitRow>,
     /// Questions waiting for an answer (E8.3).
     pub questions: usize,
+    /// Since this invocation started, and the time left at the recent rate, once there is one.
+    pub elapsed: Duration,
+    pub eta: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -52,6 +53,21 @@ pub struct WorkerRow {
     /// Bytes per second, ssh workers only.
     pub push_rate: Option<f64>,
     pub pull_rate: Option<f64>,
+    /// The worker's machine, once it has sent a sample.
+    pub host: Option<HostRow>,
+}
+
+/// Samples of CPU use kept for the history line.
+pub const HISTORY: usize = 240;
+
+/// A worker's machine, for its panel.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostRow {
+    pub stats: xdo_proto::HostStats,
+    /// Average CPU use, oldest first, one per sample.
+    pub history: Vec<u8>,
+    /// The CPU model, from the fingerprint.
+    pub cpu: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -64,71 +80,9 @@ pub struct UnitRow {
 }
 
 impl Snapshot {
-    /// The live block, each line at most `width` characters.
+    /// The live block in plain text, each line at most `width` columns.
     pub fn lines(&self, width: usize) -> Vec<String> {
-        let mut lines = Vec::new();
-        let ratio = ratio(self.bytes_before, self.bytes_after);
-        let failed = if self.units_failed > 0 {
-            format!(", {} failed", self.units_failed)
-        } else {
-            String::new()
-        };
-        let counts = format!(
-            " {}/{} archives{failed}  {} pages",
-            self.units_settled, self.units_total, self.pages_done
-        );
-        let bar_width = width.saturating_sub(counts.chars().count() + 2).clamp(10, 40);
-        lines.push(format!(
-            "{}{counts}",
-            bar(self.units_settled, self.units_total, bar_width)
-        ));
-        lines.push(format!(
-            "converted: {} → {}{ratio}",
-            human_bytes(self.bytes_before),
-            human_bytes(self.bytes_after)
-        ));
-        let name_width = self
-            .workers
-            .iter()
-            .map(|w| w.name.chars().count())
-            .max()
-            .unwrap_or(0);
-        for w in &self.workers {
-            let mut line = format!(
-                "  {:name_width$}  {:>3}/{:<3} {:>6.1} pages/min",
-                w.name, w.busy, w.slots, w.pages_per_min
-            );
-            if let (Some(push), Some(pull)) = (w.push_rate, w.pull_rate) {
-                line.push_str(&format!(
-                    "  push {}/s  pull {}/s",
-                    human_bytes(push as u64),
-                    human_bytes(pull as u64)
-                ));
-            }
-            if !w.state.is_empty() {
-                line.push_str(&format!("  ({})", w.state));
-            }
-            lines.push(line);
-        }
-        for u in self.units.iter().take(UNIT_ROWS) {
-            lines.push(format!(
-                "  {} {:>4}/{:<4} {:<9} {}",
-                bar(u.done, u.total, 12),
-                u.done,
-                u.total,
-                u.phase,
-                u.name
-            ));
-        }
-        if self.units.len() > UNIT_ROWS {
-            lines.push(format!("  … and {} more open", self.units.len() - UNIT_ROWS));
-        }
-        let mut state = self.state.to_string();
-        if self.questions > 0 {
-            state.push_str(&format!(" — {} question(s) waiting", self.questions));
-        }
-        lines.push(state);
-        lines.into_iter().map(|l| truncate(&l, width)).collect()
+        crate::view::render(self, width, usize::MAX, crate::view::Style::PLAIN)
     }
 
     /// One line, for logs and pipes.
@@ -158,21 +112,6 @@ fn ratio(before: u64, after: u64) -> String {
         String::new()
     } else {
         format!(" ({:.1}%)", after as f64 * 100.0 / before as f64)
-    }
-}
-
-fn bar(done: usize, total: usize, width: usize) -> String {
-    let filled = (done.min(total) * width).checked_div(total).unwrap_or(0);
-    format!("[{}{}]", "#".repeat(filled), ".".repeat(width - filled))
-}
-
-fn truncate(line: &str, width: usize) -> String {
-    if line.chars().count() <= width {
-        line.to_string()
-    } else {
-        let mut s: String = line.chars().take(width.saturating_sub(1)).collect();
-        s.push('…');
-        s
     }
 }
 
@@ -285,6 +224,9 @@ pub struct Display<W: Write> {
     verbose: bool,
     /// Routine lines ([`Display::info`]) go to the run log only (`xd`).
     quiet: bool,
+    style: crate::view::Style,
+    /// Columns and rows, when not the terminal's (tests).
+    size: Option<(usize, usize)>,
 }
 
 impl<W: Write> Display<W> {
@@ -299,7 +241,19 @@ impl<W: Write> Display<W> {
             log: None,
             verbose: false,
             quiet: false,
+            style: if mode == Mode::Live {
+                crate::view::Style::detect()
+            } else {
+                crate::view::Style::PLAIN
+            },
+            size: None,
         }
+    }
+
+    /// Draws in `style` at `size` (columns, rows) instead of what the terminal says.
+    pub fn set_look(&mut self, style: crate::view::Style, size: Option<(usize, usize)>) {
+        self.style = style;
+        self.size = size;
     }
 
     pub fn set_quiet(&mut self, quiet: bool) {
@@ -376,14 +330,19 @@ impl<W: Write> Display<W> {
         }
         match self.mode {
             Mode::Live => {
-                self.erase();
-                let width = terminal_width();
-                let mut block = String::new();
-                let lines = snapshot.lines(width);
+                let (columns, rows) = self.size.unwrap_or_else(terminal_size);
+                // One synchronized update, so the block never flickers (xs-rs does the same).
+                let mut block = String::from("\x1b[?2026h");
+                if self.drawn > 0 {
+                    block.push_str(&format!("\x1b[{}F\x1b[J", self.drawn));
+                    self.drawn = 0;
+                }
+                let lines = crate::view::render(snapshot, columns.saturating_sub(1), rows, self.style);
                 for line in &lines {
                     block.push_str(line);
                     block.push_str("\x1b[K\n");
                 }
+                block.push_str("\x1b[?2026l");
                 let _ = self.out.write_all(block.as_bytes());
                 let _ = self.out.flush();
                 self.drawn = lines.len();
@@ -456,14 +415,21 @@ impl RunLog {
     }
 }
 
-/// The terminal's width: `COLUMNS`, else 100. (No ioctl: unsafe code is forbidden here.)
-fn terminal_width() -> usize {
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|c| c.parse::<usize>().ok())
-        .filter(|c| *c >= 20)
-        .unwrap_or(100)
-        .saturating_sub(1)
+/// The terminal's columns and rows: stderr's, else `COLUMNS` and `LINES`, else 100 by 50.
+fn terminal_size() -> (usize, usize) {
+    if let Some((terminal_size::Width(w), terminal_size::Height(h))) =
+        terminal_size::terminal_size_of(io::stderr())
+    {
+        return (usize::from(w), usize::from(h));
+    }
+    let var = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|c| c.parse::<usize>().ok())
+            .filter(|c| *c >= 10)
+            .unwrap_or(default)
+    };
+    (var("COLUMNS", 100), var("LINES", 50))
 }
 
 #[cfg(test)]
@@ -495,6 +461,7 @@ mod tests {
                     pages_per_min: 0.0,
                     push_rate: Some(2048.0),
                     pull_rate: Some(0.0),
+                    host: None,
                 },
             ],
             units: vec![UnitRow {
@@ -504,33 +471,56 @@ mod tests {
                 total: 12,
             }],
             questions: 1,
+            elapsed: Duration::from_secs(75),
+            eta: None,
         }
     }
 
     #[test]
-    fn the_block_has_a_row_per_worker_and_open_unit() {
+    fn the_block_has_the_run_each_machine_and_the_open_units() {
         let lines = snapshot().lines(100);
-        assert_eq!(lines.len(), 6, "{lines:#?}");
-        assert!(lines[0].starts_with("[####") && lines[0].contains("5/10 archives, 1 failed  120 pages"));
-        assert_eq!(lines[1], "converted: 10.0 MiB → 6.0 MiB (60.0%)");
+        let text = lines.join("\n");
         assert!(
-            lines[2].contains("local") && lines[2].contains("3/4") && lines[2].contains("60.0 pages/min")
+            lines[0].starts_with("xdo · running · 0:01:15 elapsed · 1 question(s) waiting"),
+            "{text}"
         );
-        assert!(lines[3].contains("push 2.0 KiB/s") && lines[3].ends_with("(connecting)"));
-        assert!(lines[4].contains("[######......]") && lines[4].ends_with("encoding  Book.cbz"));
-        assert_eq!(lines[5], "Running — 1 question(s) waiting");
-        assert!(snapshot().lines(30).iter().all(|l| l.chars().count() <= 30));
+        assert!(
+            lines[1].contains("50.0%  5/10 archives · 1 failed · 120 pages"),
+            "{text}"
+        );
+        assert_eq!(lines[2], "converted 10.0 MiB → 6.0 MiB (60.0%)");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(" xdo  3/4 encoding · 60 pages/min")),
+            "{text}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("── apollo · connecting ─")),
+            "{text}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("6/12    encoding   Book.cbz")),
+            "{text}"
+        );
+        assert!(snapshot().lines(30).iter().all(|l| crate::view::width(l) <= 30));
     }
 
     #[test]
     fn log_lines_scroll_above_the_live_block() {
         let mut d = Display::new(Vec::new(), Mode::Live);
+        d.set_look(crate::view::Style::PLAIN, Some((101, 200)));
         d.status(&snapshot());
+        let drawn = d.drawn;
+        assert_eq!(drawn, snapshot().lines(100).len());
         writeln!(d, "converted a book").unwrap();
         let out = String::from_utf8(d.out.clone()).unwrap();
-        // Six lines drawn, then erased before the log line.
+        // The block is drawn in one synchronized update, then erased before the log line.
+        assert!(out.starts_with("\x1b[?2026hxdo · running"), "{out:?}");
         assert!(
-            out.contains("Running — 1 question(s) waiting\x1b[K\n\x1b[6F\x1b[Jconverted a book\n"),
+            out.ends_with(&format!(
+                "Book.cbz\x1b[K\n\x1b[?2026l\x1b[{drawn}F\x1b[Jconverted a book\n"
+            )),
             "{out:?}"
         );
         // A prompt keeps the block away until its line ends.

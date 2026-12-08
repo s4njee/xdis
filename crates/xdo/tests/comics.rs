@@ -1498,8 +1498,11 @@ fn the_live_display_is_drawn_below_the_log_lines_and_erased() {
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(err.contains("pages/min\x1b[K\n"), "{err:?}");
-    assert!(err.contains("converted: "), "{err:?}");
-    assert!(err.contains("encoding  Book "), "{err:?}");
+    assert!(err.contains("converted "), "{err:?}");
+    assert!(err.contains("encoding   Book "), "{err:?}");
+    // The machine's panel, once the worker has sent a sample.
+    assert!(err.contains("── local"), "{err:?}");
+    assert!(err.contains(" mem  "), "{err:?}");
     assert!(err.contains("\x1b[J[1/3] converted Book"), "{err:?}");
     // The block is erased before the closing summary.
     let tail = &err[err.rfind("3 archives: 3 converted").unwrap()..];
