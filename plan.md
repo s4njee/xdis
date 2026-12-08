@@ -1016,7 +1016,7 @@ Step 10 notes (2026-12-08, the full Dekai run):
 
   ```
   target/release/xdis run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
-      --open-units 16 --accept-mismatch 093a90962b5886f2 --accept-mismatch 8a732d20e985c86c
+      --open-units 16 --accept-mismatch 0eddef2d3c849622 --accept-mismatch 84f635a19a32477f
   ```
 
   - `xdis doctor` shows apollo's fingerprint differing only in version strings (dav1d, aom and
@@ -1077,15 +1077,19 @@ Step 10 notes (2026-12-08, the full Dekai run):
     the bytes converted.
   - Then a panel per machine: CPU model, threads and uptime; a sparkline of CPU use over the last
     240 samples; average use, clock, temperature and load; a meter per CPU, numbered down the
-    columns like btop, with xdis's own CPUs in green; memory and swap; network and disk; and xdis's
+    columns like btop, with xdis's own CPUs bright; memory and swap; network and disk; and xdis's
     slots, pages a minute and transfers. Then the open archives.
-  - The look is xs-rs's (`rs/xs-rs/src/progress.rs` on the xs-rs branches):
-    - rich-style `━` bars with half cells, EVA-01 green when full. The red is crimson (220,20,60)
-      on a dark crimson track, in place of xs-rs's NERV red (asked 2026-12-08: "i also want the
-      color to be a more crimson red");
-    - sizes in amber, rates in a lighter crimson, times in Unit-01 purple, loads from green through
-      amber to crimson;
-    - the same palette detection (NO_COLOR, TERM, COLORTERM), ASCII when the locale isn't UTF-8,
+  - The look started as xs-rs's (`rs/xs-rs/src/progress.rs` on the xs-rs branches). On
+    2026-12-08 it became greyscale with crimson bars ("i also want the color to be a more crimson
+    red"; bars "more minimalistic like the latest version of pip"; "remove almost all color and
+    make it greyscale, except for progress/activity/temperature bars that are crimson red. Any
+    temperatures reported should use a green to red scale"; "use different shades of grey"):
+    - every bar is pip's thin `━` line with half cells, crimson (220,20,60) where filled on pip's
+      grey23 track, the per-CPU and memory meters included; CPU history is a braille line (⣀⣤⣶⣿);
+    - text is in shades of grey: names brightest, then text, times, sizes, rates, labels, borders;
+      percentages brighten with load;
+    - temperatures go green, amber, red by how close each sensor is to its limit;
+    - xs-rs's palette detection (NO_COLOR, TERM, COLORTERM), ASCII when the locale isn't UTF-8,
       and one synchronized update per redraw (`?2026h`/`?2026l`).
   - The size comes from the terminal (`terminal_size`). When the screen is short, the per-CPU meters
     go first, then the panels become one line each, then fewer open archives are shown.
