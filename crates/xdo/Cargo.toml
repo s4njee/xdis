@@ -8,17 +8,22 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+nix = { version = "0.32", features = ["signal", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
+signal-hook = "0.4"
 thiserror = "2.0.21"
 toml = "1.2.3"
 xdo-jobs = { version = "0.1.0", path = "../xdo-jobs" }
 xdo-ledger = { version = "0.1.0", path = "../xdo-ledger" }
+xdo-proto = { version = "0.1.0", path = "../xdo-proto" }
+xdo-transport = { version = "0.1.0", path = "../xdo-transport" }
 xdo-zip = { version = "0.1.0", path = "../xdo-zip" }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+nix = { version = "0.32", features = ["signal", "process"] }
 tempfile = "3.27.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

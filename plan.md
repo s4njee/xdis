@@ -713,7 +713,7 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** steps 1 and 2 are implemented, except for the manual host setup (E0.2, E0.3), which
+**Status (2026-12-08):** steps 1–3 are implemented, except for the manual host setup (E0.2, E0.3), which
 waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01). `scripts/check.sh` passes.
 
 Step 2 notes, for whoever continues:
@@ -727,12 +727,24 @@ Step 2 notes, for whoever continues:
   a new run, which the classify cache makes cheap. A run with failed units stays `active`, and rerunning it
   retries the failed units.
 - Until E6, a unit found in `committing` on restart is judged by whether its part file still exists.
-- Ctrl-C is not handled yet (E7, step 3): a killed run resumes correctly (`a_killed_run_resumes_where_it_stopped`),
-  but encoders already started finish on their own.
 - Retries follow E5.3 in process: transient up to 5 attempts with 2/4/8/16 s backoff, deterministic once more,
   capability at once.
 - Packing fails an archive whose central directory repeats a name: the zip reader keeps one entry per name, so a
   raw copy would drop members.
+
+Step 3 notes:
+- Encoding runs in `xdo worker --stdio` (`crates/xdo/src/worker.rs`), started by the coordinator in its own
+  process group (`session.rs`). Protocol types are in `crates/xdo-proto`; `crates/xdo-transport` has the
+  `Transport` trait and `LocalTransport`. Leases carry the session id; late messages with an old epoch are
+  ignored; a session that goes quiet for 15 s or closes its channel is ended and its tasks requeued uncounted;
+  a lost local worker is restarted with backoff, and five sessions in a row that finish nothing stop the run.
+- Task deadlines are `--page-timeout` (120 s) × pages; an expired task is cancelled and retried as transient.
+- E7: the first Ctrl-C or SIGTERM drains (`--drain-timeout`, 120 s), the second aborts, the third exits 130 at
+  once. An interrupted run exits 130 and stays active. E7.3 runs 8 random trials in `cargo test`, not 500; run
+  `random_interrupts_always_resume` with a larger count before the full-library run.
+- Stopping a session closes its channel first, so the worker kills its encoders' process groups; only a worker
+  that does not exit within 4 s is killed with SIGKILL, which cannot reach encoders it started. The E3.2 test
+  with `ssh localhost` waits for step 5.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
@@ -742,7 +754,7 @@ Step 2 notes, for whoever continues:
    - `xdo runs`.
 2. *Done.* **E2.1–E2.3** and **E2.5–E2.6** with local execution only (`execute` called in process). This replaces
    czbtoavif on one host and proves the ZIP port against the reference.
-3. **E3 plus E4.1 (LocalTransport) plus E5**: a real local worker process with leases. **E7** goes in now, not
+3. *Done.* **E3 plus E4.1 (LocalTransport) plus E5**: a real local worker process with leases. **E7** goes in now, not
    later, because every later piece must respect the drain and abort states.
 4. **E6** (commit intents) and **E1.3** (reconcile), with fault injection.
 5. **E4.2–E4.4** (XsRsTransport), after XDO-01 and XDO-02 land in xsyncv4, then **E11** (self-deploy) and

@@ -19,6 +19,8 @@ pub mod exit {
     pub const OK: u8 = 0;
     pub const FAILED: u8 = 1;
     pub const USAGE: u8 = 2;
+    /// Ctrl-C stopped the run; rerunning resumes it.
+    pub const INTERRUPTED: u8 = 130;
 }
 
 #[derive(Debug, Parser)]
@@ -44,6 +46,22 @@ enum Command {
     Run(RunArgs),
     /// List recorded runs, newest first
     Runs,
+    /// Run tasks for a coordinator over stdin and stdout (started by xdo itself)
+    #[command(hide = true)]
+    Worker(WorkerCmd),
+}
+
+#[derive(Debug, Args)]
+struct WorkerCmd {
+    /// Speak the control protocol on stdin and stdout (the only mode)
+    #[arg(long, required = true)]
+    stdio: bool,
+    /// Tasks to run at once [default: the CPU count]
+    #[arg(long)]
+    slots: Option<u32>,
+    /// Scratch root for task files copied to this host
+    #[arg(long, value_name = "DIR")]
+    scratch: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -89,6 +107,12 @@ struct ComicsAvifArgs {
     /// Start even though czbtoavif seems to be running
     #[arg(long)]
     ignore_czbtoavif: bool,
+    /// Seconds a task may run per page before it is cancelled and retried
+    #[arg(long, default_value_t = 120, value_name = "SECS")]
+    page_timeout: u64,
+    /// Seconds the first Ctrl-C waits for tasks in flight before aborting
+    #[arg(long, default_value_t = 120, value_name = "SECS")]
+    drain_timeout: u64,
 }
 
 pub fn main() -> ExitCode {
@@ -108,6 +132,15 @@ pub fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<u8> {
+    if let Command::Worker(w) = &cli.command {
+        let slots = w
+            .slots
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
+        return crate::worker::main(crate::worker::WorkerArgs {
+            slots: slots.max(1),
+            scratch: w.scratch.clone(),
+        });
+    }
     let config = Config::load(cli.config.as_deref())?;
     let db = match cli.db {
         Some(db) => db,
@@ -119,6 +152,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             job: Job::ComicsAvif(args),
         }) => comics_avif(&config, &db, args),
         Command::Runs => runs(&db),
+        Command::Worker(_) => unreachable!("handled above"),
     }
 }
 
@@ -186,6 +220,8 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Resu
         open_units: args.open_units.into(),
         slots: args.jobs.map_or_else(|| local_slots(config), usize::from),
         ignore_czbtoavif: args.ignore_czbtoavif,
+        page_timeout: std::time::Duration::from_secs(args.page_timeout.max(1)),
+        drain_timeout: std::time::Duration::from_secs(args.drain_timeout),
     };
     let _lock = guard::lock(opts.root())?;
     if !args.ignore_czbtoavif {
@@ -220,6 +256,10 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Resu
     }
     let summary = comics::run(&mut ledger, &opened.run, &opts, std::io::stderr())?;
     eprintln!("{}", comics::summary_text(&summary));
+    if summary.interrupted {
+        eprintln!("Interrupted. Rerun the same command to resume.");
+        return Ok(exit::INTERRUPTED);
+    }
     if summary.failed > 0 {
         eprintln!(
             "Errors are in {}. Rerun the same command to retry the failed archives.",

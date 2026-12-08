@@ -11,6 +11,7 @@
 
 mod runs;
 mod schema;
+mod sessions;
 mod stamp;
 mod states;
 mod tasks;
@@ -34,8 +35,9 @@ pub const SCHEMA_VERSION: i64 = schema::MIGRATIONS.len() as i64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    // Not marked as the source: the message already includes it, and `{:#}` would repeat it.
     #[error("ledger database error: {0}")]
-    Sql(#[from] rusqlite::Error),
+    Sql(rusqlite::Error),
     #[error("ledger I/O error at {path}: {source}")]
     Io { path: PathBuf, source: std::io::Error },
     #[error("ledger schema version {found} is newer than this xdo supports ({supported}); use a newer xdo")]
@@ -51,6 +53,12 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Sql(e)
+    }
+}
 
 /// An open ledger. Methods that change state take `&mut self` and run in one transaction.
 pub struct Ledger {

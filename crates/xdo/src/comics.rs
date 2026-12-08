@@ -1,9 +1,10 @@
-//! The `comics-avif` run on this machine alone (plan.md §6 step 2): discovery and classification
-//! (E2.1), planning and extraction (E2.2, E2.3), encoding in a pool of threads (E2.4), packing and
-//! verification (E2.5), and publication (E2.6).
+//! The `comics-avif` coordinator: discovery and classification (E2.1), planning and extraction
+//! (E2.2, E2.3), handing tasks to worker sessions under leases (E3, E5), packing and verification
+//! (E2.5), publication (E2.6), and Ctrl-C (E7).
 //!
-//! One thread owns the ledger and makes every decision. Encoding runs in `slots` threads; planning
-//! and packing run in one short-lived thread per unit. All of them report back over one channel.
+//! One thread owns the ledger and makes every decision. Encoding runs in worker processes
+//! (`xdo worker --stdio`, one session each); planning and packing run in one short-lived thread per
+//! unit. Session readers, unit threads and the signal thread all report over one channel.
 //! Archives are opened (planned and staged) while the encoders could use more work, up to
 //! `open_units` at once, and tasks are handed out earliest archive first, so archives finish
 //! roughly in order and staging stays bounded (E5.1).
@@ -18,24 +19,32 @@ use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use xdo_jobs::comics::{check_output, execute_chunk, Manifest, Tools};
-use xdo_jobs::{CancelToken, FailureClass, TaskError};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use xdo_jobs::comics::{check_output, Manifest};
+use xdo_jobs::{FailureClass, TaskError};
 use xdo_ledger::{
     AttemptEnd, ErrorClass, FileStamp, Lease, Ledger, NewTask, NewUnit, RunRecord, RunState, SkipReason,
     TaskState, UnitEnd, UnitRecord, UnitState, Verdict,
 };
+use xdo_proto::{FromWorker, ToWorker, LOST_AFTER_SECS};
+use xdo_transport::{LocalTransport, TaskDirs, Transport};
 use xdo_zip::{ChunkSpec, Classification, ExpectedPage};
 
 use crate::guard::{self, XDO_DIR};
 use crate::paths::is_archive;
+use crate::session::{Session, SessionEvent};
 
 pub const JOB: &str = "comics-avif";
 const WORKER: &str = "local";
+/// A worker that has not answered `hello` within this long is treated as lost.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Consecutive worker sessions that may end without finishing a task before the run gives up.
+const MAX_WORKER_FAILURES: u32 = 5;
 /// Attempts a transient failure gets before the task gives up (E5.3).
 const TRANSIENT_ATTEMPTS: u32 = 5;
 /// Attempts a deterministic failure gets (E5.3): one retry.
@@ -52,8 +61,13 @@ pub struct Options {
     pub smaller_only: bool,
     pub chunk_pages: usize,
     pub open_units: usize,
+    /// Slots of the local worker.
     pub slots: usize,
     pub ignore_czbtoavif: bool,
+    /// A task is cancelled and retried once it has run this long per page (E5.2).
+    pub page_timeout: Duration,
+    /// After the first Ctrl-C, how long to wait for tasks in flight before aborting (E7.4).
+    pub drain_timeout: Duration,
 }
 
 impl Options {
@@ -76,6 +90,8 @@ pub struct Summary {
     pub failed: usize,
     /// Units settled by an earlier invocation of this run.
     pub already_settled: usize,
+    /// Ctrl-C (or SIGTERM) stopped the run before every unit settled.
+    pub interrupted: bool,
     pub bytes_before: u64,
     pub bytes_after: u64,
 }
@@ -313,15 +329,6 @@ fn plan_unit(job: &PlanJob) -> Result<Planned, String> {
     Ok(Planned::Chunks(chunks))
 }
 
-struct EncodeJob {
-    unit: i64,
-    idx: u32,
-    lease: Lease,
-    input: PathBuf,
-    output: PathBuf,
-    cancel: CancelToken,
-}
-
 struct PackJob {
     src: PathBuf,
     stamp: FileStamp,
@@ -390,16 +397,18 @@ enum Event {
         unit: i64,
         result: Result<Planned, String>,
     },
-    Encoded {
-        unit: i64,
-        idx: u32,
-        lease: Lease,
-        result: Result<(), TaskError>,
-    },
     Packed {
         unit: i64,
         result: Result<Packed, String>,
     },
+    /// From worker `worker`'s session number `seq`. Events from an earlier session are ignored.
+    Session {
+        worker: usize,
+        seq: u32,
+        event: SessionEvent,
+    },
+    /// The first or second Ctrl-C (or SIGTERM). A third exits at once.
+    Interrupt(u32),
 }
 
 /// Runs `f` on a new thread and sends its result as an event, turning a panic into an error.
@@ -424,39 +433,6 @@ fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
     format!("internal error: {text}")
 }
 
-fn encoder_pool(
-    slots: usize,
-    tools: Tools,
-    events: &Sender<Event>,
-) -> (Sender<EncodeJob>, Vec<thread::JoinHandle<()>>) {
-    let (tx, rx) = mpsc::channel::<EncodeJob>();
-    let rx = Arc::new(Mutex::new(rx));
-    let handles = (0..slots)
-        .map(|_| {
-            let rx = Arc::clone(&rx);
-            let events = events.clone();
-            let tools = tools.clone();
-            thread::spawn(move || loop {
-                let job = match rx.lock().expect("encoder queue").recv() {
-                    Ok(job) => job,
-                    Err(_) => return,
-                };
-                let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                    execute_chunk(&tools, &job.input, &job.output, &job.cancel, |_, _| {}).map(drop)
-                }))
-                .unwrap_or_else(|p| Err(TaskError::failed(FailureClass::Transient, panic_message(&p))));
-                let _ = events.send(Event::Encoded {
-                    unit: job.unit,
-                    idx: job.idx,
-                    lease: job.lease,
-                    result,
-                });
-            })
-        })
-        .collect();
-    (tx, handles)
-}
-
 // ---------------------------------------------------------------------------------------------
 // The coordinator loop
 
@@ -471,7 +447,6 @@ struct OpenUnit {
     record: UnitRecord,
     dst: Option<PathBuf>,
     phase: Phase,
-    cancel: CancelToken,
     chunks: Vec<ChunkSpec>,
     task_ids: Vec<i64>,
     failures: Vec<u32>,
@@ -495,6 +470,54 @@ struct Ready {
     idx: u32,
 }
 
+/// Why a task in flight was cancelled by the coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelWhy {
+    /// It ran past its deadline: retried as a transient failure.
+    Deadline,
+    /// Its unit failed: the result no longer matters.
+    UnitFailed,
+}
+
+struct InFlight {
+    unit: i64,
+    idx: u32,
+    lease: Lease,
+    deadline: Instant,
+    cancelled: Option<CancelWhy>,
+}
+
+/// One configured worker and its current session.
+struct Worker {
+    name: String,
+    slots: usize,
+    transport: Box<dyn Transport>,
+    session: Option<Session>,
+    /// Numbers this worker's sessions; events carry it.
+    seq: u32,
+    in_flight: HashMap<i64, InFlight>,
+    /// When to start the next session, after a lost one.
+    restart_at: Option<Instant>,
+    /// Sessions in a row that ended without finishing a task.
+    failures_in_row: u32,
+    finished_a_task: bool,
+}
+
+impl Worker {
+    fn ready(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.slots.is_some())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Running,
+    /// No new units or tasks; tasks in flight finish, and finished units are packed and published.
+    Draining {
+        until: Instant,
+    },
+}
+
 struct Driver<'a, W: Write> {
     ledger: &'a mut Ledger,
     opts: &'a Options,
@@ -502,13 +525,13 @@ struct Driver<'a, W: Write> {
     out: W,
     events_tx: Sender<Event>,
     events: Receiver<Event>,
-    encode_tx: Option<Sender<EncodeJob>>,
+    workers: Vec<Worker>,
+    mode: Mode,
     pending: VecDeque<(UnitRecord, Option<PathBuf>)>,
     open: HashMap<i64, OpenUnit>,
     ready: BTreeSet<Ready>,
     /// Tasks waiting out a retry backoff.
     delayed: Vec<(Instant, Ready)>,
-    busy: usize,
     summary: Summary,
     settled: usize,
 }
@@ -541,6 +564,7 @@ pub fn run(ledger: &mut Ledger, run: &RunRecord, opts: &Options, out: impl Write
         run_dir: opts.root().join(XDO_DIR).join("runs").join(&run.id),
     };
     let (events_tx, events) = mpsc::channel();
+    ledger.end_open_sessions(&run.id, "coordinator restarted")?;
     let mut driver = Driver {
         ledger,
         opts,
@@ -548,31 +572,59 @@ pub fn run(ledger: &mut Ledger, run: &RunRecord, opts: &Options, out: impl Write
         out,
         events_tx,
         events,
-        encode_tx: None,
+        workers: vec![Worker {
+            name: WORKER.into(),
+            slots: opts.slots,
+            transport: Box::new(LocalTransport),
+            session: None,
+            seq: 0,
+            in_flight: HashMap::new(),
+            restart_at: Some(Instant::now()),
+            failures_in_row: 0,
+            finished_a_task: false,
+        }],
+        mode: Mode::Running,
         pending: VecDeque::new(),
         open: HashMap::new(),
         ready: BTreeSet::new(),
         delayed: Vec::new(),
-        busy: 0,
         summary: Summary::default(),
         settled: 0,
     };
     driver.reconcile(&discovered.candidates)?;
-    let (encode_tx, workers) = encoder_pool(opts.slots, Tools::from_env(), &driver.events_tx);
-    driver.encode_tx = Some(encode_tx);
+    let mut signals = Signals::new([SIGINT, SIGTERM]).context("install signal handlers")?;
+    let signal_handle = signals.handle();
+    {
+        let tx = driver.events_tx.clone();
+        thread::spawn(move || {
+            let mut count = 0;
+            for _ in signals.forever() {
+                count += 1;
+                if count >= 3 {
+                    eprintln!("Interrupted. Rerun the same command to resume.");
+                    std::process::exit(130);
+                }
+                let _ = tx.send(Event::Interrupt(count));
+            }
+        });
+    }
     let result = driver.main_loop();
-    if result.is_err() {
-        for unit in driver.open.values() {
-            unit.cancel.cancel();
+    signal_handle.close();
+    let interrupted = match result {
+        Ok(interrupted) => interrupted,
+        Err(e) => {
+            driver.stop_workers("the coordinator failed");
+            return Err(e);
         }
-    }
-    driver.encode_tx = None;
-    for w in workers {
-        let _ = w.join();
-    }
-    result?;
-    let summary = driver.summary.clone();
-    if summary.failed == 0 {
+    };
+    driver.stop_workers(if interrupted {
+        "interrupted"
+    } else {
+        "run finished"
+    });
+    let mut summary = driver.summary.clone();
+    summary.interrupted = interrupted;
+    if summary.failed == 0 && !interrupted {
         driver.ledger.set_run_state(&run.id, RunState::Completed)?;
         let _ = remove_dir(&driver.layout.run_dir);
     }
@@ -650,26 +702,235 @@ impl<W: Write> Driver<'_, W> {
         Ok(())
     }
 
-    fn main_loop(&mut self) -> anyhow::Result<()> {
+    /// Runs until every unit settles (`Ok(false)`) or Ctrl-C stops the run (`Ok(true)`).
+    fn main_loop(&mut self) -> anyhow::Result<bool> {
         loop {
-            self.fill_window()?;
-            self.dispatch()?;
-            if self.open.is_empty() && self.pending.is_empty() {
-                return Ok(());
+            self.maintain_workers()?;
+            match self.mode {
+                Mode::Running => {
+                    self.fill_window()?;
+                    self.dispatch()?;
+                    if self.open.is_empty() && self.pending.is_empty() {
+                        return Ok(false);
+                    }
+                }
+                Mode::Draining { until } => {
+                    if self.open.is_empty() && self.pending.is_empty() {
+                        return Ok(false);
+                    }
+                    let busy =
+                        self.in_flight_total() > 0 || self.open.values().any(|u| u.phase != Phase::Encoding);
+                    if !busy {
+                        return Ok(true);
+                    }
+                    if Instant::now() >= until {
+                        let _ = writeln!(self.out, "Drain timeout reached: aborting.");
+                        self.abort()?;
+                        return Ok(true);
+                    }
+                }
             }
-            let timeout = self
-                .delayed
-                .iter()
-                .map(|(at, _)| at.saturating_duration_since(Instant::now()))
-                .min()
-                .unwrap_or(Duration::from_secs(60))
-                .max(Duration::from_millis(1));
-            match self.events.recv_timeout(timeout) {
+            match self.events.recv_timeout(self.next_wakeup()) {
+                Ok(Event::Interrupt(1)) => self.start_drain(),
+                Ok(Event::Interrupt(_)) => {
+                    let _ = writeln!(self.out, "Aborting.");
+                    self.abort()?;
+                    return Ok(true);
+                }
                 Ok(event) => self.handle(event)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => unreachable!("the driver holds a sender"),
             }
         }
+    }
+
+    /// The soonest moment something time-based is due: a retry, a deadline, a worker restart, or
+    /// the next liveness check.
+    fn next_wakeup(&self) -> Duration {
+        let now = Instant::now();
+        let mut next = now + Duration::from_secs(1);
+        for (at, _) in &self.delayed {
+            next = next.min(*at);
+        }
+        for w in &self.workers {
+            if let Some(at) = w.restart_at {
+                next = next.min(at);
+            }
+            for f in w.in_flight.values() {
+                if f.cancelled.is_none() {
+                    next = next.min(f.deadline);
+                }
+            }
+        }
+        if let Mode::Draining { until } = self.mode {
+            next = next.min(until);
+        }
+        next.saturating_duration_since(now).max(Duration::from_millis(1))
+    }
+
+    fn in_flight_total(&self) -> usize {
+        self.workers.iter().map(|w| w.in_flight.len()).sum()
+    }
+
+    fn slots_total(&self) -> usize {
+        self.workers.iter().map(|w| w.slots).sum()
+    }
+
+    fn start_drain(&mut self) {
+        if self.mode != Mode::Running {
+            return;
+        }
+        self.mode = Mode::Draining {
+            until: Instant::now() + self.opts.drain_timeout,
+        };
+        let _ = writeln!(
+            self.out,
+            "Draining: {} tasks in flight. Press Ctrl-C again to abort.",
+            self.in_flight_total()
+        );
+        for w in &mut self.workers {
+            if let Some(s) = &mut w.session {
+                let _ = s.send(&ToWorker::Drain);
+            }
+            w.restart_at = None;
+        }
+    }
+
+    /// E7.1 Aborting: stop every worker (which kills its encoders), return their leased tasks to
+    /// `staged`, and delete what they were writing. Units being planned or packed are left for the
+    /// next start to reconcile; nothing is ever renamed halfway, because publishing happens on
+    /// this thread.
+    fn abort(&mut self) -> anyhow::Result<()> {
+        for w in &mut self.workers {
+            if let Some(s) = &mut w.session {
+                let _ = s.send(&ToWorker::Abort);
+            }
+        }
+        self.stop_workers("aborted");
+        Ok(())
+    }
+
+    /// Stops every session and requeues whatever it still held.
+    fn stop_workers(&mut self, reason: &str) {
+        for i in 0..self.workers.len() {
+            let w = &mut self.workers[i];
+            w.restart_at = None;
+            if let Some(mut s) = w.session.take() {
+                s.stop();
+                let _ = self.ledger.end_session(&s.id, reason);
+            }
+            let in_flight: Vec<InFlight> = self.workers[i].in_flight.drain().map(|(_, f)| f).collect();
+            for f in in_flight {
+                let _ = self.ledger.end_attempt(
+                    f.lease,
+                    &AttemptEnd::Requeued {
+                        reason: reason.into(),
+                    },
+                );
+                let _ = remove_dir(&self.layout.incoming(f.unit, f.idx));
+            }
+        }
+    }
+
+    /// Starts sessions that are due, and ends ones that went quiet. Cancels tasks past their
+    /// deadline.
+    fn maintain_workers(&mut self) -> anyhow::Result<()> {
+        let now = Instant::now();
+        for i in 0..self.workers.len() {
+            let w = &mut self.workers[i];
+            if let Some(s) = &w.session {
+                let quiet = now.saturating_duration_since(s.last_seen);
+                if s.slots.is_none() && now.saturating_duration_since(s.started) > HELLO_TIMEOUT {
+                    self.lose_worker(i, "no hello_ack within 30 s")?;
+                } else if s.slots.is_some() && quiet > Duration::from_secs(LOST_AFTER_SECS) {
+                    self.lose_worker(i, "no heartbeat for 15 s")?;
+                }
+                continue;
+            }
+            if w.restart_at.is_some_and(|at| at <= now) && self.mode == Mode::Running {
+                w.restart_at = None;
+                w.seq += 1;
+                let seq = w.seq;
+                let session_id = format!("{}-{}-{}-{seq}", self.layout.run_id, w.name, xdo_ledger::now_ms());
+                let tx = self.events_tx.clone();
+                let session =
+                    Session::spawn_local(&w.name, &self.layout.run_id, &session_id, w.slots, move |event| {
+                        let _ = tx.send(Event::Session {
+                            worker: i,
+                            seq,
+                            event,
+                        });
+                    })
+                    .with_context(|| format!("start worker {}", w.name))?;
+                w.finished_a_task = false;
+                self.ledger
+                    .start_session(&session_id, &self.layout.run_id, &w.name)?;
+                self.workers[i].session = Some(session);
+            }
+        }
+        for w in &mut self.workers {
+            let Some(session) = &mut w.session else { continue };
+            for (task_id, f) in &mut w.in_flight {
+                if f.cancelled.is_none() && f.deadline <= now {
+                    f.cancelled = Some(CancelWhy::Deadline);
+                    let _ = session.send(&ToWorker::CancelTask {
+                        task_id: *task_id,
+                        epoch: f.lease.epoch,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends worker `i`'s session: its tasks go back to the queue without counting as failures
+    /// (E5.3), and a new session is started with backoff while the run is running.
+    fn lose_worker(&mut self, i: usize, reason: &str) -> anyhow::Result<()> {
+        let w = &mut self.workers[i];
+        let Some(mut session) = w.session.take() else {
+            return Ok(());
+        };
+        session.stop();
+        self.ledger.end_session(&session.id, reason)?;
+        let w = &mut self.workers[i];
+        if w.finished_a_task {
+            w.failures_in_row = 0;
+        } else {
+            w.failures_in_row += 1;
+        }
+        let failures = w.failures_in_row;
+        let name = w.name.clone();
+        let in_flight: Vec<InFlight> = w.in_flight.drain().map(|(_, f)| f).collect();
+        for f in in_flight {
+            self.ledger.end_attempt(
+                f.lease,
+                &AttemptEnd::Requeued {
+                    reason: format!("lost worker: {reason}"),
+                },
+            )?;
+            remove_dir(&self.layout.incoming(f.unit, f.idx))?;
+            if let Some(unit) = self.open.get_mut(&f.unit) {
+                unit.in_flight -= 1;
+                if unit.failed.is_none() {
+                    self.ready.insert(Ready {
+                        ordinal: unit.record.ordinal,
+                        unit: f.unit,
+                        idx: f.idx,
+                    });
+                }
+                self.after_task(f.unit)?;
+            }
+        }
+        if self.mode != Mode::Running || reason == "drained" {
+            return Ok(());
+        }
+        let _ = writeln!(self.out, "Worker {name} lost ({reason}); restarting it.");
+        if failures >= MAX_WORKER_FAILURES {
+            bail!("worker {name} failed {failures} times in a row without finishing a task (last: {reason})");
+        }
+        let backoff = Duration::from_secs(1 << failures.min(3));
+        self.workers[i].restart_at = Some(Instant::now() + backoff);
+        Ok(())
     }
 
     /// Opens units while the encoders could use more work (about two tasks per slot) and fewer
@@ -678,8 +939,9 @@ impl<W: Write> Driver<'_, W> {
     fn fill_window(&mut self) -> anyhow::Result<()> {
         loop {
             let planning = self.open.values().filter(|u| u.phase == Phase::Planning).count();
-            let queued = self.ready.len() + self.delayed.len() + self.busy + planning * PLANNING_ESTIMATE;
-            if self.open.len() >= self.opts.open_units || queued >= 2 * self.opts.slots {
+            let queued =
+                self.ready.len() + self.delayed.len() + self.in_flight_total() + planning * PLANNING_ESTIMATE;
+            if self.open.len() >= self.opts.open_units || queued >= 2 * self.slots_total() {
                 return Ok(());
             }
             let Some((record, dst)) = self.pending.pop_front() else {
@@ -752,76 +1014,174 @@ impl<W: Write> Driver<'_, W> {
         let (due, waiting): (Vec<_>, Vec<_>) = self.delayed.drain(..).partition(|(at, _)| *at <= now);
         self.delayed = waiting;
         self.ready.extend(due.into_iter().map(|(_, r)| r));
-        while self.busy < self.opts.slots {
-            let Some(next) = self.ready.pop_first() else {
-                return Ok(());
-            };
-            let Some(unit) = self.open.get(&next.unit) else {
-                continue;
-            };
-            if unit.failed.is_some() {
-                continue;
-            }
-            let i = next.idx as usize;
-            let task_id = unit.task_ids[i];
-            let done_dir = self.layout.done(next.unit, next.idx);
-            // A chunk finished before a crash, but not recorded, is adopted (E1.3).
-            if done_dir.is_dir() {
-                if let Ok(manifest) = check_output(&done_dir, &unit.chunks[i]) {
-                    if let Some(lease) =
-                        self.ledger
-                            .begin_attempt(task_id, WORKER, None, TaskState::Verifying)?
-                    {
-                        self.ledger.end_attempt(lease, &done_with(&manifest))?;
-                    }
-                    self.open.get_mut(&next.unit).expect("open").remaining -= 1;
-                    self.after_task(next.unit)?;
-                    continue;
+        for wi in 0..self.workers.len() {
+            while self.workers[wi].ready() && self.workers[wi].in_flight.len() < self.workers[wi].slots {
+                let Some(next) = self.ready.pop_first() else {
+                    return Ok(());
+                };
+                if !self.dispatch_one(wi, next)? {
+                    break;
                 }
-                remove_dir(&done_dir)?;
             }
-            let incoming = self.layout.incoming(next.unit, next.idx);
-            remove_dir(&incoming)?;
-            fs::create_dir_all(&incoming).with_context(|| format!("create {}", incoming.display()))?;
-            let Some(lease) = self
-                .ledger
-                .begin_attempt(task_id, WORKER, None, TaskState::Running)?
-            else {
-                bail!("task {task_id} could not be leased");
-            };
-            let job = EncodeJob {
+        }
+        Ok(())
+    }
+
+    /// Hands one ready task to worker `wi`, or adopts its output if it finished before a crash.
+    /// Returns false if the worker could not take it.
+    fn dispatch_one(&mut self, wi: usize, next: Ready) -> anyhow::Result<bool> {
+        let Some(unit) = self.open.get(&next.unit) else {
+            return Ok(true);
+        };
+        if unit.failed.is_some() {
+            return Ok(true);
+        }
+        let i = next.idx as usize;
+        let task_id = unit.task_ids[i];
+        let pages = unit.chunks[i].pages.len() as u32;
+        let done_dir = self.layout.done(next.unit, next.idx);
+        // A chunk finished before a crash, but not recorded, is adopted (E1.3).
+        if done_dir.is_dir() {
+            if let Ok(manifest) = check_output(&done_dir, &unit.chunks[i]) {
+                if let Some(lease) = self
+                    .ledger
+                    .begin_attempt(task_id, WORKER, None, TaskState::Verifying)?
+                {
+                    self.ledger.end_attempt(lease, &done_with(&manifest))?;
+                }
+                self.open.get_mut(&next.unit).expect("open").remaining -= 1;
+                self.after_task(next.unit)?;
+                return Ok(true);
+            }
+            remove_dir(&done_dir)?;
+        }
+        let spec = serde_json::to_value(&unit.chunks[i]).expect("ChunkSpec serializes");
+        let dirs = TaskDirs {
+            task_id,
+            input: self.layout.task_input(next.unit, next.idx),
+            incoming: self.layout.incoming(next.unit, next.idx),
+        };
+        remove_dir(&dirs.incoming)?;
+        let worker = &mut self.workers[wi];
+        let wdirs = worker.transport.worker_dirs(&dirs)?;
+        let session = worker.session.as_mut().expect("a ready worker has a session");
+        let Some(lease) =
+            self.ledger
+                .begin_attempt(task_id, &worker.name, Some(&session.id), TaskState::Queued)?
+        else {
+            bail!("task {task_id} could not be leased");
+        };
+        let sent = session.send(&ToWorker::RunTask {
+            task_id,
+            epoch: lease.epoch,
+            job: JOB.into(),
+            spec,
+            input_dir: wdirs.input,
+            output_dir: wdirs.output,
+        });
+        if sent.is_err() {
+            self.ledger.end_attempt(
+                lease,
+                &AttemptEnd::Requeued {
+                    reason: "worker channel broke".into(),
+                },
+            )?;
+            self.ready.insert(next);
+            self.lose_worker(wi, "its channel broke")?;
+            return Ok(false);
+        }
+        worker.in_flight.insert(
+            task_id,
+            InFlight {
                 unit: next.unit,
                 idx: next.idx,
                 lease,
-                input: self.layout.task_input(next.unit, next.idx),
-                output: incoming,
-                cancel: unit.cancel.clone(),
-            };
-            self.open.get_mut(&next.unit).expect("open").in_flight += 1;
-            self.busy += 1;
-            self.encode_tx
-                .as_ref()
-                .expect("pool running")
-                .send(job)
-                .expect("encoder pool alive");
-        }
-        Ok(())
+                deadline: Instant::now() + self.opts.page_timeout * pages.max(1),
+                cancelled: None,
+            },
+        );
+        self.open.get_mut(&next.unit).expect("open").in_flight += 1;
+        Ok(true)
     }
 
     fn handle(&mut self, event: Event) -> anyhow::Result<()> {
         match event {
             Event::Planned { unit, result } => self.on_planned(unit, result),
-            Event::Encoded {
-                unit,
-                idx,
-                lease,
-                result,
-            } => {
-                self.busy -= 1;
-                self.on_encoded(unit, idx, lease, result)
-            }
             Event::Packed { unit, result } => self.on_packed(unit, result),
+            Event::Session { worker, seq, event } => {
+                if self.workers[worker].seq != seq || self.workers[worker].session.is_none() {
+                    return Ok(());
+                }
+                match event {
+                    SessionEvent::Message(msg) => self.on_message(worker, msg),
+                    SessionEvent::Gone(reason) => self.lose_worker(worker, &reason),
+                }
+            }
+            Event::Interrupt(_) => Ok(()),
         }
+    }
+
+    fn on_message(&mut self, wi: usize, msg: FromWorker) -> anyhow::Result<()> {
+        let w = &mut self.workers[wi];
+        let session = w.session.as_mut().expect("checked by handle");
+        session.last_seen = Instant::now();
+        match msg {
+            FromWorker::HelloAck { slots, .. } => {
+                session.slots = Some(slots);
+                w.slots = w.slots.min(slots as usize).max(1);
+            }
+            FromWorker::TaskStarted { task_id, epoch } => {
+                if let Some(f) = w.in_flight.get(&task_id).filter(|f| f.lease.epoch == epoch) {
+                    self.ledger.advance(f.lease, TaskState::Running)?;
+                }
+            }
+            FromWorker::TaskDone { task_id, epoch, .. } => {
+                if let Some(f) = take_in_flight(&mut w.in_flight, task_id, epoch) {
+                    w.finished_a_task = true;
+                    let _ = session.send(&ToWorker::Release {
+                        task_ids: vec![task_id],
+                    });
+                    let result = match f.cancelled {
+                        Some(CancelWhy::UnitFailed) => Err(TaskError::Cancelled),
+                        _ => Ok(()),
+                    };
+                    self.on_task_result(f, result)?;
+                }
+            }
+            FromWorker::TaskFailed {
+                task_id,
+                epoch,
+                class,
+                error,
+            } => {
+                if let Some(f) = take_in_flight(&mut w.in_flight, task_id, epoch) {
+                    let result = match f.cancelled {
+                        Some(CancelWhy::Deadline) => Err(TaskError::failed(
+                            FailureClass::Transient,
+                            format!(
+                                "the task ran past its deadline of {} s per page",
+                                self.opts.page_timeout.as_secs()
+                            ),
+                        )),
+                        Some(CancelWhy::UnitFailed) => Err(TaskError::Cancelled),
+                        None if matches!(self.mode, Mode::Draining { .. }) && class == "transient" => {
+                            Err(TaskError::Cancelled)
+                        }
+                        None => Err(TaskError::failed(failure_class(&class), error)),
+                    };
+                    self.on_task_result(f, result)?;
+                }
+            }
+            FromWorker::TaskProgress { .. }
+            | FromWorker::Heartbeat { .. }
+            | FromWorker::FingerprintChanged { .. } => {}
+            FromWorker::Bye { reason } => {
+                if reason != "drained" {
+                    let _ = writeln!(self.out, "Worker {} says goodbye: {reason}", w.name);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn on_planned(&mut self, id: i64, result: Result<Planned, String>) -> anyhow::Result<()> {
@@ -863,13 +1223,13 @@ impl<W: Write> Driver<'_, W> {
         }
     }
 
-    fn on_encoded(
-        &mut self,
-        id: i64,
-        idx: u32,
-        lease: Lease,
-        result: Result<(), TaskError>,
-    ) -> anyhow::Result<()> {
+    /// A task's lease ended with a result from its worker. A local worker wrote straight into
+    /// `incoming/`; a remote one would be pulled first (E4).
+    fn on_task_result(&mut self, f: InFlight, result: Result<(), TaskError>) -> anyhow::Result<()> {
+        let (id, idx, lease) = (f.unit, f.idx, f.lease);
+        if result.is_ok() {
+            self.ledger.advance(lease, TaskState::Verifying)?;
+        }
         let unit = self.open.get_mut(&id).expect("an in-flight task's unit is open");
         unit.in_flight -= 1;
         let i = idx as usize;
@@ -919,11 +1279,11 @@ impl<W: Write> Driver<'_, W> {
                     idx,
                 };
                 if give_up {
-                    unit.cancel.cancel();
                     unit.failed.get_or_insert(message.clone());
                     let path = unit.record.path.clone();
                     self.ready.retain(|r| r.unit != id);
                     self.delayed.retain(|(_, r)| r.unit != id);
+                    self.cancel_unit_tasks(id);
                     self.log_error(&path, &message);
                 } else if class == FailureClass::Transient {
                     let backoff = Duration::from_secs(1 << failures.min(4));
@@ -934,6 +1294,22 @@ impl<W: Write> Driver<'_, W> {
             }
         }
         self.after_task(id)
+    }
+
+    /// Asks the workers to cancel every task of a failed unit still in flight.
+    fn cancel_unit_tasks(&mut self, unit: i64) {
+        for w in &mut self.workers {
+            let Some(session) = &mut w.session else { continue };
+            for (task_id, f) in &mut w.in_flight {
+                if f.unit == unit && f.cancelled.is_none() {
+                    f.cancelled = Some(CancelWhy::UnitFailed);
+                    let _ = session.send(&ToWorker::CancelTask {
+                        task_id: *task_id,
+                        epoch: f.lease.epoch,
+                    });
+                }
+            }
+        }
     }
 
     /// Fails the unit once its last in-flight task returns, or packs it once every task is done.
@@ -1139,7 +1515,6 @@ impl OpenUnit {
             record,
             dst,
             phase,
-            cancel: CancelToken::new(),
             chunks: Vec::new(),
             task_ids: Vec::new(),
             failures: Vec::new(),
@@ -1154,6 +1529,22 @@ fn done_with(manifest: &Manifest) -> AttemptEnd {
     AttemptEnd::Done {
         manifest_json: Some(serde_json::to_string(manifest).expect("Manifest serializes")),
         fingerprint_id: None,
+    }
+}
+
+fn take_in_flight(in_flight: &mut HashMap<i64, InFlight>, task_id: i64, epoch: i64) -> Option<InFlight> {
+    // A message about an earlier lease of the task is ignored (E5.2).
+    if in_flight.get(&task_id)?.lease.epoch != epoch {
+        return None;
+    }
+    in_flight.remove(&task_id)
+}
+
+fn failure_class(class: &str) -> FailureClass {
+    match class {
+        "deterministic" => FailureClass::Deterministic,
+        "capability" => FailureClass::Capability,
+        _ => FailureClass::Transient,
     }
 }
 

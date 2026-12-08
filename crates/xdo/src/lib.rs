@@ -5,3 +5,5 @@ pub mod comics;
 pub mod config;
 pub mod guard;
 pub mod paths;
+pub mod session;
+pub mod worker;

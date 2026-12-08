@@ -1,8 +1,167 @@
-//! The control-plane protocol between the coordinator and its workers (plan.md §4, "Control
-//! protocol"). Messages are NDJSON objects, one per line, each carrying `"v": PROTOCOL_VERSION`.
-//!
-//! The message types arrive with the worker (E3). Until then this crate holds only the version
-//! constant, which both sides compare in `hello` and which the mismatch check (E8) treats as blocking.
+//! The control protocol between the coordinator and a worker (plan.md §4): newline-delimited JSON,
+//! one message per line, each carrying `"v": 1` and a `"type"`. The coordinator writes to the
+//! worker's stdin and reads its stdout. EOF on the worker's stdin means `abort`.
 
-/// Version of the coordinator–worker protocol. Bump it on any incompatible change to a message.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// A worker with no message for this long is treated as lost (three missed heartbeats).
+pub const HEARTBEAT_SECS: u64 = 5;
+pub const LOST_AFTER_SECS: u64 = 3 * HEARTBEAT_SECS;
+
+/// Coordinator → worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToWorker {
+    Hello {
+        proto: u32,
+        run_id: String,
+        session_id: String,
+    },
+    /// Run one task. `input_dir` and `output_dir` are paths on the worker host; the worker
+    /// creates `output_dir` (empty) itself.
+    RunTask {
+        task_id: i64,
+        epoch: i64,
+        job: String,
+        spec: Value,
+        input_dir: String,
+        output_dir: String,
+    },
+    CancelTask {
+        task_id: i64,
+        epoch: i64,
+    },
+    /// The coordinator has verified these tasks' outputs: the worker may delete its copies.
+    Release {
+        task_ids: Vec<i64>,
+    },
+    /// Accept no more tasks; finish the current ones, then say `bye` and exit.
+    Drain,
+    /// Cancel everything, clean up, and exit.
+    Abort,
+    Ping,
+}
+
+/// Worker → coordinator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromWorker {
+    HelloAck {
+        proto: u32,
+        xdo_version: String,
+        slots: u32,
+        scratch_root: Option<String>,
+        /// Tool versions and calibration hashes (E8.1); `null` until E8.
+        fingerprint: Value,
+    },
+    TaskStarted {
+        task_id: i64,
+        epoch: i64,
+    },
+    TaskProgress {
+        task_id: i64,
+        epoch: i64,
+        done: u32,
+        total: u32,
+    },
+    TaskDone {
+        task_id: i64,
+        epoch: i64,
+        manifest: Value,
+    },
+    TaskFailed {
+        task_id: i64,
+        epoch: i64,
+        /// `transient`, `deterministic` or `capability`.
+        class: String,
+        error: String,
+    },
+    Heartbeat {
+        busy: u32,
+        load1: f64,
+    },
+    FingerprintChanged {
+        fingerprint: Value,
+    },
+    Bye {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct EnvelopeOut<'a, T> {
+    v: u32,
+    #[serde(flatten)]
+    msg: &'a T,
+}
+
+#[derive(Debug, Deserialize)]
+struct EnvelopeIn<T> {
+    v: u32,
+    #[serde(flatten)]
+    msg: T,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("bad protocol line: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("protocol version {0} is not {PROTOCOL_VERSION}")]
+    Version(u32),
+}
+
+/// One line of the protocol, without its newline.
+pub fn encode<T: Serialize>(msg: &T) -> String {
+    serde_json::to_string(&EnvelopeOut {
+        v: PROTOCOL_VERSION,
+        msg,
+    })
+    .expect("protocol messages serialize")
+}
+
+pub fn decode<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, DecodeError> {
+    let envelope: EnvelopeIn<T> = serde_json::from_str(line)?;
+    if envelope.v != PROTOCOL_VERSION {
+        return Err(DecodeError::Version(envelope.v));
+    }
+    Ok(envelope.msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_with_version_and_type() {
+        let msg = ToWorker::RunTask {
+            task_id: 7,
+            epoch: 2,
+            job: "comics-avif".into(),
+            spec: serde_json::json!({"idx": 0}),
+            input_dir: "/s/in/7".into(),
+            output_dir: "/s/out/7".into(),
+        };
+        let line = encode(&msg);
+        assert!(line.starts_with(r#"{"v":1,"type":"run_task","#), "{line}");
+        assert_eq!(decode::<ToWorker>(&line).unwrap(), msg);
+        assert_eq!(
+            decode::<ToWorker>(r#"{"v":1,"type":"drain"}"#).unwrap(),
+            ToWorker::Drain
+        );
+        let line = encode(&FromWorker::Heartbeat { busy: 3, load1: 2.5 });
+        assert_eq!(line, r#"{"v":1,"type":"heartbeat","busy":3,"load1":2.5}"#);
+    }
+
+    #[test]
+    fn rejects_other_versions_and_garbage() {
+        assert!(matches!(
+            decode::<ToWorker>(r#"{"v":2,"type":"drain"}"#),
+            Err(DecodeError::Version(2))
+        ));
+        assert!(decode::<ToWorker>(r#"{"v":1,"type":"explode"}"#).is_err());
+        assert!(decode::<ToWorker>("not json").is_err());
+    }
+}

@@ -14,6 +14,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const FAKE_AVIFENC: &str = r#"#!/bin/sh
 for a; do in="$out"; out="$a"; done
 if [ -n "$XDO_FAKE_SLEEP" ]; then sleep "$XDO_FAKE_SLEEP"; fi
+if [ -n "$XDO_FAKE_LOG" ]; then echo "$in" >> "$XDO_FAKE_LOG"; fi
 if [ -n "$XDO_FAKE_FAIL" ] && grep -q BADPAGE "$in"; then echo "broken page" >&2; exit 1; fi
 { printf 'AVIF:'; cat "$in"; if [ -n "$XDO_FAKE_PAD" ]; then head -c "$XDO_FAKE_PAD" /dev/zero; fi; } > "$out"
 "#;
@@ -51,6 +52,16 @@ impl Env {
         self.path().join("library")
     }
     fn xdo(&self, args: &[&str], vars: &[(&str, &str)]) -> Output {
+        self.command(args, vars).output().unwrap()
+    }
+    /// Starts xdo in the background with stderr captured.
+    fn start(&self, args: &[&str], vars: &[(&str, &str)]) -> std::process::Child {
+        self.command(args, vars)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+    fn command(&self, args: &[&str], vars: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_xdo"));
         cmd.args(args)
             .current_dir(self.path())
@@ -64,7 +75,44 @@ impl Env {
         for (k, v) in vars {
             cmd.env(k, v);
         }
-        cmd.output().unwrap()
+        cmd
+    }
+    /// Processes started for this test (the coordinator, workers, fake encoders and their
+    /// `sleep`s), found by the test directory in their command line or environment.
+    fn processes(&self) -> Vec<u32> {
+        let needle = self.path().as_os_str().as_encoded_bytes().to_vec();
+        let me = std::process::id();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| *pid != me)
+            .filter(|pid| {
+                ["cmdline", "environ"].iter().any(|f| {
+                    std::fs::read(format!("/proc/{pid}/{f}"))
+                        .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_slice()))
+                })
+            })
+            .filter(|pid| {
+                // Zombies awaiting their parent's wait() are gone in every way that matters.
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|st| {
+                    st.rsplit(')')
+                        .next()
+                        .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
+                })
+            })
+            .collect()
+    }
+    /// Waits up to `secs` for every process of this test to exit, returning the survivors.
+    fn wait_for_no_processes(&self, secs: u64) -> Vec<u32> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let left = self.processes();
+            if left.is_empty() || std::time::Instant::now() > until {
+                return left;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 
@@ -436,4 +484,214 @@ fn a_killed_run_resumes_where_it_stopped() {
     }
     assert_eq!(run_dir_count(&env), 0);
     assert!(leftovers(&env.lib()).is_empty());
+}
+
+fn signal(child: &std::process::Child, times: usize, gap_ms: u64) {
+    for i in 0..times {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+        }
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(child.id() as i32),
+            nix::sys::signal::Signal::SIGINT,
+        )
+        .unwrap();
+    }
+}
+
+fn finish(child: std::process::Child) -> (Option<i32>, String, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        started.elapsed(),
+    )
+}
+
+fn encodes(log: &Path) -> usize {
+    std::fs::read_to_string(log).map_or(0, |s| s.lines().count())
+}
+
+/// Every book is fully converted, and nothing of the run is left behind.
+fn assert_all_converted(env: &Env, books: usize, pages: usize) {
+    for i in 0..books {
+        let names: Vec<String> = members(&env.lib().join(format!("Book {i}.cbz")))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            names.iter().filter(|n| n.ends_with(".avif")).count(),
+            pages + 1,
+            "Book {i}: {names:?}"
+        );
+    }
+    assert_eq!(run_dir_count(env), 0);
+    assert!(leftovers(&env.lib()).is_empty());
+}
+
+const SLOW: [(&str, &str); 1] = [("XDO_FAKE_SLEEP", "0.2")];
+
+#[test]
+fn one_ctrl_c_drains_and_a_rerun_finishes() {
+    let env = Env::new();
+    for i in 0..6 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 6);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let child = env.start(&args, &[SLOW[0], ("XDO_FAKE_LOG", log_s)]);
+    while encodes(&log) < 4 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    signal(&child, 1, 0);
+    let (code, err, took) = finish(child);
+    assert_eq!(code, Some(130), "{err}");
+    assert!(
+        err.contains("Draining: ") && err.contains("Interrupted. Rerun"),
+        "{err}"
+    );
+    assert!(took < std::time::Duration::from_secs(5), "drain took {took:?}");
+    assert!(
+        env.wait_for_no_processes(3).is_empty(),
+        "processes left after a drain"
+    );
+    let drained = encodes(&log);
+    assert!(drained < 6 * 7, "the drain stopped early: {drained} pages");
+
+    let out = env.xdo(
+        &["run", "comics-avif", "library", "--in-place"],
+        &[("XDO_FAKE_LOG", log_s)],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Resuming run"), "{}", stderr(&out));
+    assert_all_converted(&env, 6, 6);
+    // Chunks finished during the drain are kept: nothing is encoded twice.
+    assert_eq!(encodes(&log), 6 * 7);
+}
+
+#[test]
+fn two_ctrl_c_abort_quickly_and_three_exit_at_once() {
+    for times in [2, 3] {
+        let env = Env::new();
+        for i in 0..4 {
+            book(&env.lib().join(format!("Book {i}.cbz")), 6);
+        }
+        let log = env.path().join("encodes.log");
+        let log_s = log.to_str().unwrap();
+        let child = env.start(
+            &[
+                "run",
+                "comics-avif",
+                "library",
+                "--in-place",
+                "--chunk-pages",
+                "3",
+            ],
+            &[("XDO_FAKE_SLEEP", "2"), ("XDO_FAKE_LOG", log_s)],
+        );
+        // Wait for the first pages to be under way.
+        let started = std::time::Instant::now();
+        while env.processes().len() < 4 && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        signal(&child, times, 100);
+        let (code, err, took) = finish(child);
+        assert_eq!(code, Some(130), "{times} Ctrl-C: {err}");
+        assert!(
+            took < std::time::Duration::from_secs(6),
+            "{times} Ctrl-C took {took:?}: {err}"
+        );
+        let left = env.wait_for_no_processes(5);
+        assert!(left.is_empty(), "{times} Ctrl-C left processes {left:?}");
+
+        let out = env.xdo(&["run", "comics-avif", "library", "--in-place"], &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert_all_converted(&env, 4, 6);
+    }
+}
+
+#[test]
+fn a_killed_coordinator_leaves_no_encoders() {
+    let env = Env::new();
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    let mut child = env.start(
+        &["run", "comics-avif", "library", "--in-place"],
+        &[("XDO_FAKE_SLEEP", "30")],
+    );
+    let started = std::time::Instant::now();
+    while env.processes().len() < 4 && started.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(env.processes().len() >= 4, "encoders never started");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let left = env.wait_for_no_processes(5);
+    assert!(left.is_empty(), "left behind after SIGKILL: {left:?}");
+}
+
+/// E7.3, scaled down: 1, 2 or 3 Ctrl-C at random moments, then a rerun.
+#[test]
+fn random_interrupts_always_resume() {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for trial in 0..8 {
+        let env = Env::new();
+        for i in 0..3 {
+            book(&env.lib().join(format!("Book {i}.cbz")), 5);
+        }
+        let log = env.path().join("encodes.log");
+        let log_s = log.to_str().unwrap();
+        let child = env.start(
+            &[
+                "run",
+                "comics-avif",
+                "library",
+                "--in-place",
+                "--chunk-pages",
+                "2",
+            ],
+            &[("XDO_FAKE_SLEEP", "0.05"), ("XDO_FAKE_LOG", log_s)],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50 + next(600)));
+        let times = 1 + next(3) as usize;
+        signal(&child, times, next(200));
+        let (code, err, _) = finish(child);
+        assert!(
+            matches!(code, Some(0) | Some(130)),
+            "trial {trial} ({times} Ctrl-C): {err}"
+        );
+        assert!(
+            env.wait_for_no_processes(5).is_empty(),
+            "trial {trial}: processes left"
+        );
+        let out = env.xdo(
+            &["run", "comics-avif", "library", "--in-place"],
+            &[("XDO_FAKE_LOG", log_s)],
+        );
+        assert_eq!(out.status.code(), Some(0), "trial {trial}: {}", stderr(&out));
+        assert_all_converted(&env, 3, 5);
+        // At most the chunks in flight at the interrupt are encoded again: 3 slots × 2 pages.
+        assert!(
+            encodes(&log) <= 3 * 6 + 3 * 2,
+            "trial {trial}: {} encodes",
+            encodes(&log)
+        );
+    }
 }
