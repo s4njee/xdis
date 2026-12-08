@@ -1032,6 +1032,14 @@ Step 10 notes (2026-12-08, the full Dekai run):
     czbtoavif would keep them. Examples: a PNG with a broken signature, a GIF named `.jpg`, and a PNG
     whose `iCCP` comes before `IHDR`. `xdo status` lists them, and
     `.xdo/runs/<run>/errors.log` has the encoder's own message.
+  - One failure is in verification: `avifdec` says "BMFF parsing failed" for ARK's
+    `c001 [SecretScans]/006.jpg`. That page is 720x40229. avifenc encodes it, but libavif refuses to
+    decode anything taller than 32,768 by default ("dimensions are too large"). czbtoavif has the
+    same check, and readers built on libavif would refuse the page too, so keeping the original is
+    right.
+  - The worker rows count only tasks that were sent and not yet finished, so an ssh worker can show
+    as briefly idle (1/24) while its pulls finish. That happened even while apollo was running 22
+    encoders at 97% CPU.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
