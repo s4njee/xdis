@@ -1064,14 +1064,42 @@ Step 10 notes (2026-12-08, the full Dekai run):
     columns like btop, with xdo's own CPUs in green; memory and swap; network and disk; and xdo's
     slots, pages a minute and transfers. Then the open archives.
   - The look is xs-rs's (`rs/xs-rs/src/progress.rs` on the xs-rs branches):
-    - rich-style `━` bars with half cells, NERV red on a crimson track, EVA-01 green when full;
-    - sizes in amber, rates in alert red, times in Unit-01 purple, loads from green through amber
-      to red;
+    - rich-style `━` bars with half cells, EVA-01 green when full. The red is crimson (220,20,60)
+      on a dark crimson track, in place of xs-rs's NERV red (asked 2026-12-08: "i also want the
+      color to be a more crimson red");
+    - sizes in amber, rates in a lighter crimson, times in Unit-01 purple, loads from green through
+      amber to crimson;
     - the same palette detection (NO_COLOR, TERM, COLORTERM), ASCII when the locale isn't UTF-8,
       and one synchronized update per redraw (`?2026h`/`?2026l`).
   - The size comes from the terminal (`terminal_size`). When the screen is short, the per-CPU meters
     go first, then the panels become one line each, then fewer open archives are shown.
   - Pipes still get the summary line every 10 s.
+- Denser, with temperatures (asked 2026-12-08: "can we make it even more information dense and
+  include things like temperature"). `HostStats` gained fields with serde defaults, so a worker of
+  the previous build still decodes.
+  - Temperatures: the CPU (k10temp/zenpower Tctl, Intel's package, else a board chip's CPU sensor
+    such as nct6687's "AMD TSI", else a thermal zone), each CCD, the GPU's edge, each NVMe drive,
+    the hottest DIMM and hard disk with how many there are, and NICs that have a sensor. Each is
+    graded from where its kind runs cool to its limit.
+  - The CPU line adds pressure stall (cpu, mem, io: some avg10) and the title adds running/total
+    tasks. The core grid shows each CPU's clock beside its meter.
+  - Memory adds the page cache and the ZFS ARC. Network adds the busiest interface and its link
+    speed; disks add the busiest disk's busy time (`io_ticks`) and how many there are.
+- Full screen with ratatui, on black (asked 2026-12-08: "can you make it look like a TUI application
+  with ratatui with a full black background"), in `crates/xdo/src/tui.rs`:
+  - On a terminal the coordinator draws in the alternate screen, every cell on black, with rounded
+    crimson boxes: the run; one box per machine, side by side from 192 columns; the open
+    archives; and the log. Only changed cells are sent, in one synchronized update.
+  - There is no raw mode, since the coordinator never reads keys, so Ctrl-C is still SIGINT.
+  - Log lines go to the log box. A question (a line without its newline, such as the mismatch
+    prompt) steps out of the alternate screen, replays the last 12 lines, and comes back once the
+    answer is in.
+  - On the way out the last 40 lines are replayed into the scrollback; the run log has them all.
+    A Ctrl-C exit and a panic restore the terminal.
+  - When the screen is short, the per-CPU grid goes first, then each machine becomes one line.
+  - `XDO_DISPLAY=live` keeps the inline view, and so does `xd`, whose commands' output must stay
+    on screen.
+  - ratatui 0.30 is used without its default features, crossterm only.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
