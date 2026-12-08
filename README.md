@@ -6,7 +6,7 @@
 
 **Distributed, resumable batch runs across your own machines, over plain ssh.**
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-DC143C?style=flat-square)](#license)
+[![License: MIT](https://img.shields.io/badge/license-MIT-DC143C?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable%20·%202021-DC143C?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20·%20macOS-2b2d33?style=flat-square&logo=linux&logoColor=white)](#requirements)
 [![Transport](https://img.shields.io/badge/transport-ssh%20%2B%20xs--rs-2b2d33?style=flat-square&logo=gnubash&logoColor=white)](#how-bytes-move)
@@ -32,7 +32,7 @@ per-file command, such as ffmpeg, through a job file. And `xd` is a distributed 
 ## Why
 
 A 28,858-archive manga library needed converting to AVIF in place. The first tool,
-`czbtoavif`, ran on one 16-core machine, and it worked. But it had limits:
+[`czbtoavif`](czbtoavif.rs), ran on one 16-core machine, and it worked. But it had limits:
 
 - **A second machine sat idle.** A 12-core box one switch away did nothing for days.
 - **The archive was the unit of work.** One 1,200-page book occupied a single job while the other
@@ -172,8 +172,9 @@ resumes.
 
 ## The live view
 
-Run in a terminal, xdis draws a full-screen view on a black background, built with
-[ratatui](https://ratatui.rs) and styled after xs-rs:
+Run in a terminal, xdis draws a full-screen view with [ratatui](https://ratatui.rs): shades
+of grey on black, crimson pip-style bars for progress and activity, and temperatures on a green
+to red scale. It shows:
 
 - **The run.** Elapsed time, ETA, a progress bar, archives settled and failed, pages encoded, and
   bytes before and after.
@@ -255,4 +256,4 @@ written. Planned next:
 
 ## License
 
-MIT
+[MIT](LICENSE)

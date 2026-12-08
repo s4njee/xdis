@@ -72,6 +72,16 @@ def shape(d, sym, x, y, fg):
         else:
             d.line([cx, y, cx, oy], fill=fg)
         return True
+    if "⠀" <= sym <= "⣿":
+        # Braille: bits 0-2 and 6 are the left column, top to bottom; 3-5 and 7 the right.
+        bits = ord(sym) - 0x2800
+        spots = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)]
+        for bit, (col, row) in enumerate(spots):
+            if bits >> bit & 1:
+                dx = x + 1 + col * 4
+                dy = y + 2 + row * 4
+                d.rectangle([dx, dy, dx + 1, dy + 1], fill=fg)
+        return True
     blocks = "▁▂▃▄▅▆▇█"
     if sym in blocks:
         n = blocks.index(sym) + 1
