@@ -834,6 +834,30 @@ Step 7 notes:
   the run lock is held, and an active run needs `--abandon`. It removes `<root>/.xdo/runs/RUN` and
   `<scratch>/RUN` on every ssh worker in the config.
 
+Step 8 notes (E9):
+- `xdo run command --job job.toml INPUT (--output DIR | --in-place)`; `docs/job.example.toml` documents the
+  file (`crates/xdo/src/job.rs` parses it). The run's options record the job file's xxh3, so a changed job
+  starts a new run.
+- One driver runs both jobs: `Options.job` is `Job::Comics` or `Job::Exec`, and `crates/xdo/src/comics/task.rs`
+  holds what differs (the task spec, its timeout, the output check, which files to pull, staging and packing).
+  The worker side is `crates/xdo-jobs/src/exec.rs`, which `xd` (E13) reuses: it runs an argv with no shell in
+  the task's input directory, substitutes whole `{input}`/`{output}` arguments, runs `verify`, and writes a
+  manifest. It can also collect the new and changed files under its working directory.
+- Staging hard-links the input into `tasks/0/` (copying across filesystems). The link changes the source's
+  ctime, so the unit's stamp is recorded again after staging (`Ledger::set_unit_stamp`); size, mtime and inode
+  must be unchanged.
+- Publishing goes through E6. `--output` links the result without replacing anything. `--in-place` replaces the
+  input when the output has the same extension, and otherwise writes the output beside the input without
+  replacing anything.
+- A non-zero exit or a failing `verify` is a deterministic failure: the file is tried twice, then fails alone.
+- Workers are started with `--job exec --tool …`. Their fingerprint then covers only the job's tools (path, plus
+  the first line of `--version`, or `-version` for ffmpeg). It has no calibration, and a missing tool is
+  blocking.
+- Not done: E9.2 (`-j 8`/`--direct` for files over 1 GB, scratch limits, and `statvfs` in heartbeats). It needs
+  the XDO-05 heartbeat field and measurements on the real link.
+- A completed run's inputs are not remembered: rerunning `--in-place` with the same extension converts again,
+  as `fd -x` would. With `--output`, or another extension, files whose output exists are skipped.
+
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
    - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
@@ -849,7 +873,7 @@ Step 7 notes:
    xsyncv4, then **E11** (self-deploy) and **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
 6. *Done (`xdo doctor` came with step 7).* **E8**: mismatch detection and prompts.
 7. *Done.* **E10**: the display and the remaining commands, including `xdo doctor` from E8.4.
-8. **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
+8. **E9**: the command job (*done, except E9.2*), then **E13** (`xd`), which reuses its `exec` implementation.
 9. **E12.3**: real acceptance, then the full Dekai run.
 
 Do not start the full-library run until E7.3, E6.3 and E12.3 pass.

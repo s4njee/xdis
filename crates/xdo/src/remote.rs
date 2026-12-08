@@ -177,7 +177,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Makes sure the worker host has this coordinator's xdo, and returns where it is (E11.1).
 /// `scratch` is the configured scratch root, which may start with `~/`.
 /// The command that starts a worker session deployed with [`deploy`].
-pub fn worker_script(deployed: &Deployed, slots: Option<usize>, remote_xs_rs: &str) -> String {
+pub fn worker_script(
+    deployed: &Deployed,
+    slots: Option<usize>,
+    remote_xs_rs: &str,
+    extra: &[String],
+) -> String {
     let mut script = format!(
         "exec {} worker --stdio --scratch {}",
         sh_quote(&deployed.exe),
@@ -187,6 +192,10 @@ pub fn worker_script(deployed: &Deployed, slots: Option<usize>, remote_xs_rs: &s
         script.push_str(&format!(" --slots {n}"));
     }
     script.push_str(&format!(" --xs-rs {}", sh_path(remote_xs_rs)));
+    for arg in extra {
+        script.push(' ');
+        script.push_str(&sh_quote(arg));
+    }
     script
 }
 

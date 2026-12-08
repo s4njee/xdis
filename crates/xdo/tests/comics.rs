@@ -1663,3 +1663,223 @@ fn doctor_reaches_every_worker_and_shows_how_they_differ() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("far: cannot be used"), "{text}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// The command job (plan.md E9)
+
+/// A job that upper-cases text files, logging each run's working directory to `$XDO_CMD_LOG`, and
+/// failing on files that contain "bad".
+fn upcase_job(env: &Env, output_extension: Option<&str>) -> PathBuf {
+    let ext = output_extension.map_or(String::new(), |e| format!("output_extension = \"{e}\"\n"));
+    let path = env.path().join("job.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "kind = \"command\"\nmatch = [\"*.TXT\"]\n{ext}\
+             command = [\"sh\", \"-c\", \"echo \\\"$PWD\\\" >> \\\"$XDO_CMD_LOG\\\"; sleep ${{XDO_CMD_SLEEP:-0}}; \
+             ! grep -q bad \\\"$1\\\" && tr a-z A-Z < \\\"$1\\\" > \\\"$2\\\"\", \"sh\", \"{{input}}\", \"{{output}}\"]\n\
+             verify = [\"test\", \"-s\", \"{{output}}\"]\n\
+             tools = [\"sh\", \"tr\"]\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn text_files(env: &Env, n: usize) {
+    std::fs::create_dir_all(env.lib().join("sub")).unwrap();
+    for i in 0..n {
+        let dir = if i % 2 == 0 {
+            env.lib()
+        } else {
+            env.lib().join("sub")
+        };
+        std::fs::write(dir.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+    }
+    std::fs::write(env.lib().join("other.dat"), "not matched\n").unwrap();
+}
+
+fn cmd_log(env: &Env) -> (PathBuf, String) {
+    let log = env.path().join("cmd.log");
+    let s = log.to_str().unwrap().to_string();
+    (log, s)
+}
+
+#[test]
+fn a_command_job_writes_each_output_under_the_output_folder() {
+    let env = Env::new();
+    text_files(&env, 4);
+    let job = upcase_job(&env, Some("up"));
+    let (_, log) = cmd_log(&env);
+    let out_dir = env.path().join("out");
+    let args = [
+        "run",
+        "command",
+        "--job",
+        job.to_str().unwrap(),
+        "library",
+        "--output",
+        out_dir.to_str().unwrap(),
+    ];
+    let out = env.xdo(&args, &[("XDO_CMD_LOG", &log)]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("4 files: 4 converted"), "{err}");
+    for i in 0..4 {
+        let rel = if i % 2 == 0 {
+            format!("f{i}.up")
+        } else {
+            format!("sub/f{i}.up")
+        };
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join(&rel)).unwrap(),
+            format!("FILE {i}\n"),
+            "{rel}"
+        );
+    }
+    assert!(!out_dir.join("other.up").exists());
+    assert_eq!(
+        std::fs::read_to_string(env.lib().join("f0.txt")).unwrap(),
+        "file 0\n"
+    );
+
+    // Again: every output exists, so nothing runs.
+    std::fs::remove_file(env.path().join("cmd.log")).unwrap();
+    let out = env.xdo(&args, &[("XDO_CMD_LOG", &log)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!env.path().join("cmd.log").exists(), "{}", stderr(&out));
+
+    // A bad job file is a usage error.
+    std::fs::write(&job, "kind = \"command\"\nmatch = []\ncommand = [\"x\"]\n").unwrap();
+    let out = env.xdo(&args, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}
+
+#[test]
+fn a_command_job_in_place_replaces_or_writes_beside_its_input() {
+    let env = Env::new();
+    text_files(&env, 3);
+    std::fs::set_permissions(env.lib().join("f0.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    let (_, log) = cmd_log(&env);
+    let job = upcase_job(&env, None);
+    let args = [
+        "run",
+        "command",
+        "--job",
+        job.to_str().unwrap(),
+        "library",
+        "--in-place",
+    ];
+    let out = env.xdo(&args, &[("XDO_CMD_LOG", &log)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(env.lib().join("f0.txt")).unwrap(),
+        "FILE 0\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.lib().join("sub/f1.txt")).unwrap(),
+        "FILE 1\n"
+    );
+    let mode = std::fs::metadata(env.lib().join("f0.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o640);
+    assert!(!std::fs::read_dir(env.lib())
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with(".xdo-part")));
+
+    let env = Env::new();
+    text_files(&env, 2);
+    let job = upcase_job(&env, Some("up"));
+    let args = [
+        "run",
+        "command",
+        "--job",
+        job.to_str().unwrap(),
+        "library",
+        "--in-place",
+    ];
+    let out = env.xdo(&args, &[("XDO_CMD_LOG", &log)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(env.lib().join("f0.up")).unwrap(),
+        "FILE 0\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.lib().join("f0.txt")).unwrap(),
+        "file 0\n"
+    );
+}
+
+#[test]
+fn a_failing_command_fails_only_its_file() {
+    let env = Env::new();
+    text_files(&env, 3);
+    std::fs::write(env.lib().join("f0.txt"), "bad\n").unwrap();
+    let (log_path, log) = cmd_log(&env);
+    let job = upcase_job(&env, Some("up"));
+    let args = [
+        "run",
+        "command",
+        "--job",
+        job.to_str().unwrap(),
+        "library",
+        "--in-place",
+    ];
+    let out = env.xdo(&args, &[("XDO_CMD_LOG", &log)]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("FAILED f0.txt: sh exited with 1 Original retained."),
+        "{err}"
+    );
+    assert!(err.contains("3 files: 2 converted"), "{err}");
+    // Deterministic: tried twice (E5.3).
+    let runs = std::fs::read_to_string(&log_path).unwrap().lines().count();
+    assert_eq!(runs, 2 + 2, "{err}");
+    assert!(!env.lib().join("f0.up").exists());
+    assert!(env.lib().join("sub/f1.up").exists());
+}
+
+#[test]
+fn a_command_job_runs_on_ssh_workers_too() {
+    let Some(env) = remote_env() else { return };
+    text_files(&env, 8);
+    let (log_path, log) = cmd_log(&env);
+    let job = upcase_job(&env, Some("up"));
+    let (k, v) = ssh_vars(&env);
+    let args = [
+        "run",
+        "command",
+        "--job",
+        job.to_str().unwrap(),
+        "library",
+        "--in-place",
+    ];
+    let out = env.xdo(&args, &[(k, &v), ("XDO_CMD_LOG", &log), ("XDO_CMD_SLEEP", "0.3")]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("Worker far connected"), "{err}");
+    assert!(err.contains("8 files: 8 converted"), "{err}");
+    for i in 0..8 {
+        let dir = if i % 2 == 0 {
+            env.lib()
+        } else {
+            env.lib().join("sub")
+        };
+        assert_eq!(
+            std::fs::read_to_string(dir.join(format!("f{i}.up"))).unwrap(),
+            format!("FILE {i}\n")
+        );
+    }
+    let remote = env.path().join("remote").display().to_string();
+    let far = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with(&remote))
+        .count();
+    assert!(far > 0, "{err}");
+    assert!(remote_leftovers(&env).is_empty(), "{:?}", remote_leftovers(&env));
+}

@@ -37,10 +37,16 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts `xdo worker --stdio` on this host. `xs_rs` is reported in its fingerprint.
-    pub fn local_command(slots: usize, xs_rs: Option<&std::path::Path>) -> io::Result<Command> {
+    /// Starts `xdo worker --stdio` on this host. `xs_rs` is reported in its fingerprint; `extra`
+    /// names the job (`Job::worker_args`).
+    pub fn local_command(
+        slots: usize,
+        xs_rs: Option<&std::path::Path>,
+        extra: &[String],
+    ) -> io::Result<Command> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.args(["worker", "--stdio", "--slots", &slots.to_string()]);
+        cmd.args(extra);
         if let Some(xs) = xs_rs {
             cmd.arg("--xs-rs").arg(xs);
         }

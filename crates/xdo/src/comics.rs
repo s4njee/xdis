@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use signal_hook::iterator::Signals;
-use xdo_jobs::comics::{check_output, Manifest, MANIFEST_FILE};
+use xdo_jobs::comics::Manifest;
 use xdo_jobs::{CancelToken, FailureClass, TaskError};
 use xdo_ledger::{
     AttemptEnd, CommitIntent, ErrorClass, FileStamp, Lease, Ledger, NewTask, NewUnit, RunRecord, RunState,
@@ -38,11 +38,14 @@ use xdo_zip::{ChunkSpec, Classification, ExpectedPage};
 use crate::display::{self, Display, Meter, Snapshot, UnitRow, WorkerRow};
 use crate::fingerprint::Fingerprint;
 use crate::guard::{self, XDO_DIR};
-use crate::paths::is_archive;
+use crate::job::Job;
 use crate::remote::{DeploySource, Ssh};
 use crate::session::{Session, SessionEvent};
 
 mod mismatch;
+mod task;
+
+use task::TaskSpec;
 
 pub use mismatch::NoWorkers;
 
@@ -70,6 +73,8 @@ const REMOTE_RETRY_MAX: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// What is done to each file.
+    pub job: Job,
     /// Canonical input: a directory, or one archive.
     pub input: PathBuf,
     /// Canonical output root; `None` means in place.
@@ -142,6 +147,8 @@ pub struct Summary {
     pub interrupted: bool,
     pub bytes_before: u64,
     pub bytes_after: u64,
+    /// The units are files of a command job, not archives.
+    pub files: bool,
 }
 
 impl Summary {
@@ -190,7 +197,7 @@ fn discover(opts: &Options) -> anyhow::Result<Discovered> {
                     } else if name != XDO_DIR {
                         dirs.push(path);
                     }
-                } else if kind.is_file() && is_archive(&path) {
+                } else if kind.is_file() && opts.job.matches(&entry.file_name()) {
                     found.push(path);
                 }
             }
@@ -205,8 +212,17 @@ fn discover(opts: &Options) -> anyhow::Result<Discovered> {
         let meta = path
             .symlink_metadata()
             .with_context(|| format!("read {}", path.display()))?;
+        let extension = match &opts.job {
+            Job::Comics => Some("cbz".to_string()),
+            Job::Exec(e) => e.output_extension.clone(),
+        };
+        let with_extension = |p: PathBuf| match &extension {
+            Some(ext) => p.with_extension(ext),
+            None => p,
+        };
         let dst = match &opts.output {
-            None => None,
+            // In place, a command whose output has another extension writes beside its input.
+            None => Some(with_extension(path.clone())).filter(|d| *d != path),
             Some(root) => {
                 let relative = if dir_mode {
                     path.strip_prefix(&opts.input)
@@ -215,7 +231,7 @@ fn discover(opts: &Options) -> anyhow::Result<Discovered> {
                 } else {
                     PathBuf::from(path.file_name().expect("an archive has a file name"))
                 };
-                let dst = root.join(relative).with_extension("cbz");
+                let dst = with_extension(root.join(relative));
                 if let Some(other) = destinations.insert(dst.clone(), path.clone()) {
                     bail!(
                         "{} and {} would both be written to {}",
@@ -338,10 +354,12 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 
 enum Planned {
     Skip(SkipReason),
-    Chunks(Vec<ChunkSpec>),
+    /// The tasks, and the source's stamp if planning changed its ctime.
+    Tasks(Vec<TaskSpec>, Option<FileStamp>),
 }
 
 struct PlanJob {
+    job: Job,
     src: PathBuf,
     stamp: FileStamp,
     dst: Option<PathBuf>,
@@ -366,6 +384,10 @@ fn plan_unit(job: &PlanJob) -> Result<Planned, String> {
             Err(e) => return Err(format!("check output path: {e}")),
         }
     }
+    if let Job::Exec(e) = &job.job {
+        return task::plan_exec(e, &job.src, job.stamp, &job.tasks_dir)
+            .map(|(tasks, stamp)| Planned::Tasks(tasks, Some(stamp)));
+    }
     if job.stamp.size == 0 {
         return Ok(Planned::Skip(SkipReason::Empty));
     }
@@ -383,13 +405,16 @@ fn plan_unit(job: &PlanJob) -> Result<Planned, String> {
     let chunks =
         xdo_zip::extract_chunks(&job.src, &plan, job.chunk_pages, &tmp).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &job.tasks_dir).map_err(|e| format!("publish staging: {e}"))?;
-    Ok(Planned::Chunks(chunks))
+    Ok(Planned::Tasks(
+        chunks.into_iter().map(TaskSpec::Chunk).collect(),
+        None,
+    ))
 }
 
 struct PackJob {
     src: PathBuf,
     stamp: FileStamp,
-    chunks: Vec<ChunkSpec>,
+    chunks: Vec<TaskSpec>,
     done_dirs: Vec<PathBuf>,
     part: PathBuf,
     output_dirs: Option<(PathBuf, PathBuf)>,
@@ -405,14 +430,29 @@ fn pack_unit(job: &PackJob) -> Result<Packed, String> {
     if current_stamp(&job.src) != Some(job.stamp) {
         return Err("source archive changed while it was being processed. Original retained.".into());
     }
+    if let [TaskSpec::Exec(_)] = job.chunks.as_slice() {
+        if let Some((dir, root)) = &job.output_dirs {
+            create_output_dirs(dir, root)?;
+        }
+        let (size, xxh3) = task::pack_exec(&job.done_dirs[0], &job.part)?;
+        return Ok(Packed::Part { size, xxh3 });
+    }
+    let chunks: Vec<ChunkSpec> = job
+        .chunks
+        .iter()
+        .filter_map(|c| match c {
+            TaskSpec::Chunk(c) => Some(c.clone()),
+            TaskSpec::Exec(_) => None,
+        })
+        .collect();
     let plan = xdo_zip::plan(&job.src).map_err(|e| e.to_string())?;
-    let planned: Vec<_> = job.chunks.iter().flat_map(|c| c.pages.iter().cloned()).collect();
+    let planned: Vec<_> = chunks.iter().flat_map(|c| c.pages.iter().cloned()).collect();
     if plan.pages != planned {
         return Err("source archive no longer matches its plan. Original retained.".into());
     }
     let mut avif_for = HashMap::new();
     let mut expected = Vec::with_capacity(planned.len());
-    for (chunk, dir) in job.chunks.iter().zip(&job.done_dirs) {
+    for (chunk, dir) in chunks.iter().zip(&job.done_dirs) {
         let manifest = read_manifest(dir)?;
         for (page, m) in chunk.pages.iter().zip(&manifest.pages) {
             avif_for.insert(page.n, dir.join(&m.file));
@@ -532,7 +572,7 @@ struct OpenUnit {
     record: UnitRecord,
     dst: Option<PathBuf>,
     phase: Phase,
-    chunks: Vec<ChunkSpec>,
+    chunks: Vec<TaskSpec>,
     task_ids: Vec<i64>,
     failures: Vec<u32>,
     remaining: usize,
@@ -599,6 +639,8 @@ struct Remote {
     xs: Arc<XsRsTransport>,
     scratch: String,
     deploy: Arc<DeploySource>,
+    /// `xdo worker` arguments that name the job.
+    job_args: Vec<String>,
 }
 
 /// One configured worker and its current session.
@@ -774,7 +816,10 @@ pub fn run(
         open: HashMap::new(),
         ready: BTreeSet::new(),
         delayed: Vec::new(),
-        summary: Summary::default(),
+        summary: Summary {
+            files: matches!(opts.job, Job::Exec(_)),
+            ..Summary::default()
+        },
         settled: 0,
         mismatch,
         pages_done: 0,
@@ -850,6 +895,7 @@ fn make_workers(opts: &Options, layout: &Layout) -> anyhow::Result<Vec<Worker>> 
                     xs: xs.clone(),
                     scratch: scratch.clone(),
                     deploy: deploy.clone(),
+                    job_args: opts.job.worker_args(),
                 };
                 (xs, Some(remote))
             }
@@ -895,7 +941,7 @@ fn connect_remote(
     on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
 ) -> Result<Connected, String> {
     let deployed = crate::remote::deploy(&r.ssh, &r.xs, &r.scratch, &r.deploy, cancel)?;
-    let script = crate::remote::worker_script(&deployed, slots, &r.xs.remote_xs_rs);
+    let script = crate::remote::worker_script(&deployed, slots, &r.xs.remote_xs_rs, &r.job_args);
     let session = Session::spawn(r.ssh.command(&script), name, run_id, session_id, on_event)
         .map_err(|e| format!("start {}: {e}", r.ssh.program.display()))?;
     Ok(Connected {
@@ -1236,7 +1282,8 @@ impl<W: Write> Driver<'_, W> {
             match &w.remote {
                 None => {
                     let xs_rs = Some(self.opts.xs_rs.as_path()).filter(|p| p.is_file());
-                    let session = Session::local_command(w.slots, xs_rs).and_then(|cmd| {
+                    let job_args = self.opts.job.worker_args();
+                    let session = Session::local_command(w.slots, xs_rs, &job_args).and_then(|cmd| {
                         Session::spawn(cmd, &w.name, &self.layout.run_id, &session_id, on_event)
                     });
                     let session = session.with_context(|| format!("start worker {}", w.name))?;
@@ -1252,6 +1299,7 @@ impl<W: Write> Driver<'_, W> {
                         xs: r.xs.clone(),
                         scratch: r.scratch.clone(),
                         deploy: r.deploy.clone(),
+                        job_args: r.job_args.clone(),
                     };
                     let (name, run_id, slots, tx) = (
                         w.name.clone(),
@@ -1411,11 +1459,13 @@ impl<W: Write> Driver<'_, W> {
             let Some((record, dst)) = self.pending.pop_front() else {
                 return Ok(());
             };
-            if record.stamp.size == 0 {
+            if record.stamp.size == 0 && self.opts.job == Job::Comics {
                 self.settle(record.id, &record.path, UnitEnd::Skipped(SkipReason::Empty))?;
                 continue;
             }
-            let cached = self.ledger.cached_verdict(JOB, &record.path, record.stamp)?;
+            let cached = self
+                .ledger
+                .cached_verdict(self.opts.job.name(), &record.path, record.stamp)?;
             let exists = dst
                 .as_ref()
                 .is_some_and(|d| d.symlink_metadata().is_ok_and(|m| m.is_file()));
@@ -1425,6 +1475,7 @@ impl<W: Write> Driver<'_, W> {
             }
             self.ledger.set_unit_state(record.id, UnitState::Planning)?;
             let job = PlanJob {
+                job: self.opts.job.clone(),
                 src: record.path.clone(),
                 stamp: record.stamp,
                 dst: dst.clone(),
@@ -1447,18 +1498,19 @@ impl<W: Write> Driver<'_, W> {
         let tasks = self.ledger.tasks(record.id)?;
         let mut unit = OpenUnit::new(record, dst, Phase::Encoding);
         for task in &tasks {
-            let chunk: ChunkSpec = serde_json::from_str(&task.spec_json)
+            let chunk = TaskSpec::from_json(&self.opts.job, &task.spec_json)
                 .with_context(|| format!("task {} has an unreadable spec", task.id))?;
             unit.chunks.push(chunk);
             unit.task_ids.push(task.id);
             unit.failures.push(task.failures);
             // A chunk recorded as done must still be in staging, intact (E1.3).
             let redo = task.state == TaskState::Done
-                && check_output(
-                    &self.layout.done(task.unit_id, task.idx),
-                    unit.chunks.last().expect("pushed"),
-                )
-                .is_err();
+                && unit
+                    .chunks
+                    .last()
+                    .expect("pushed")
+                    .check(&self.layout.done(task.unit_id, task.idx))
+                    .is_err();
             if redo {
                 self.ledger.redo_task(task.id)?;
                 remove_dir(&self.layout.done(task.unit_id, task.idx))?;
@@ -1547,12 +1599,12 @@ impl<W: Write> Driver<'_, W> {
             let task_id = unit.task_ids[i];
             let done_dir = self.layout.done(next.unit, next.idx);
             if done_dir.is_dir() {
-                if let Ok(manifest) = check_output(&done_dir, &unit.chunks[i]) {
+                if let Ok(manifest) = unit.chunks[i].check(&done_dir) {
                     if let Some(lease) =
                         self.ledger
                             .begin_attempt(task_id, ADOPTED, None, TaskState::Verifying)?
                     {
-                        self.ledger.end_attempt(lease, &done_with(&manifest, None))?;
+                        self.ledger.end_attempt(lease, &done_with(manifest, None))?;
                     }
                     self.open.get_mut(&next.unit).expect("open").remaining -= 1;
                     self.after_task(next.unit)?;
@@ -1608,17 +1660,17 @@ impl<W: Write> Driver<'_, W> {
         let f = worker.in_flight.get_mut(&task_id).expect("leased");
         let unit = &self.open[&f.unit];
         let chunk = &unit.chunks[f.idx as usize];
-        let spec = serde_json::to_value(chunk).expect("ChunkSpec serializes");
+        let spec = chunk.to_value();
         let dirs = self.layout.task_dirs(task_id, f.unit, f.idx);
         let wdirs = worker.transport.worker_dirs(worker.scratch.as_deref(), &dirs)?;
         f.stage = Stage::Sent;
-        f.deadline = Some(Instant::now() + self.opts.page_timeout * (chunk.pages.len() as u32).max(1));
+        f.deadline = Some(Instant::now() + chunk.timeout(&self.opts.job, self.opts.page_timeout));
         let epoch = f.lease.epoch;
         let session = worker.session.as_mut().expect("a ready worker has a session");
         let sent = session.send(&ToWorker::RunTask {
             task_id,
             epoch,
-            job: JOB.into(),
+            job: self.opts.job.name().into(),
             spec,
             input_dir: wdirs.input,
             output_dir: wdirs.output,
@@ -1889,10 +1941,9 @@ impl<W: Write> Driver<'_, W> {
                 let f = w.in_flight.get_mut(&task_id).expect("checked");
                 if remote && f.cancelled != Some(CancelWhy::UnitFailed) {
                     // The output is pulled before it is checked (E4.4).
-                    match serde_json::from_value::<Manifest>(manifest) {
-                        Ok(m) => {
-                            f.files = m.pages.into_iter().map(|p| p.file).collect();
-                            f.files.push(MANIFEST_FILE.into());
+                    match task::files_to_pull(&self.opts.job, manifest) {
+                        Ok(files) => {
+                            f.files = files;
                             f.stage = Stage::Pulling;
                             f.deadline = None;
                             self.ledger.advance(f.lease, TaskState::Pulling)?;
@@ -1983,20 +2034,23 @@ impl<W: Write> Driver<'_, W> {
             Ok(Planned::Skip(reason)) => {
                 if reason == SkipReason::NoWork {
                     self.ledger
-                        .store_verdict(JOB, &path, stamp, Verdict::Done, None)?;
+                        .store_verdict(self.opts.job.name(), &path, stamp, Verdict::Done, None)?;
                 }
                 self.open.remove(&id);
                 remove_dir(&self.layout.unit_dir(id))?;
                 self.settle(id, &path, UnitEnd::Skipped(reason))
             }
-            Ok(Planned::Chunks(chunks)) => {
+            Ok(Planned::Tasks(chunks, restamp)) => {
+                if let Some(stamp) = restamp {
+                    self.ledger.set_unit_stamp(id, stamp)?;
+                }
                 self.ledger
-                    .store_verdict(JOB, &path, stamp, Verdict::Todo, None)?;
+                    .store_verdict(self.opts.job.name(), &path, stamp, Verdict::Todo, None)?;
                 let tasks: Vec<NewTask> = chunks
                     .iter()
                     .map(|c| NewTask {
-                        idx: c.idx,
-                        spec_json: serde_json::to_string(c).expect("ChunkSpec serializes"),
+                        idx: c.idx(),
+                        spec_json: c.to_value().to_string(),
                     })
                     .collect();
                 self.ledger.add_tasks(id, &tasks)?;
@@ -2038,7 +2092,8 @@ impl<W: Write> Driver<'_, W> {
         let i = idx as usize;
         let incoming = self.layout.incoming(id, idx);
         let outcome = result.and_then(|()| {
-            check_output(&incoming, &unit.chunks[i])
+            unit.chunks[i]
+                .check(&incoming)
                 .map_err(|e| TaskError::failed(FailureClass::Transient, format!("output check: {e}")))
         });
         match outcome {
@@ -2049,9 +2104,9 @@ impl<W: Write> Driver<'_, W> {
                 fs::rename(&incoming, &done)
                     .with_context(|| format!("move {} into done/", incoming.display()))?;
                 self.ledger
-                    .end_attempt(lease, &done_with(&manifest, fingerprint))?;
+                    .end_attempt(lease, &done_with(manifest, fingerprint))?;
                 unit.remaining -= 1;
-                let pages = unit.chunks[i].pages.len() as u64;
+                let pages = unit.chunks[i].pages();
                 self.pages_done += pages;
                 self.workers[wi].pages.add(Instant::now(), pages);
             }
@@ -2156,13 +2211,19 @@ impl<W: Write> Driver<'_, W> {
             src: unit.record.path.clone(),
             stamp: unit.record.stamp,
             chunks: unit.chunks.clone(),
-            done_dirs: unit.chunks.iter().map(|c| self.layout.done(id, c.idx)).collect(),
+            done_dirs: unit
+                .chunks
+                .iter()
+                .map(|c| self.layout.done(id, c.idx()))
+                .collect(),
             part: self.layout.part(id, unit.publish_to()),
-            output_dirs: unit.dst.as_ref().map(|d| {
-                (
-                    d.parent().expect("output has a folder").to_path_buf(),
-                    self.opts.output.clone().expect("output mode"),
-                )
+            output_dirs: self.opts.output.as_ref().and_then(|root| {
+                unit.dst.as_ref().map(|d| {
+                    (
+                        d.parent().expect("output has a folder").to_path_buf(),
+                        root.clone(),
+                    )
+                })
             }),
             smaller_only: self.opts.smaller_only,
         };
@@ -2239,7 +2300,7 @@ impl<W: Write> Driver<'_, W> {
     /// E6.3: finishes or undoes a commit that was cut short. Returns the unit's end, or `None`
     /// when the unit must be packed again.
     fn recover_commit(&mut self, intent: &CommitIntent, src: &Path) -> anyhow::Result<Option<UnitEnd>> {
-        let in_place = self.opts.output.is_none();
+        let in_place = intent.dst == src;
         let matches = |path: &Path| {
             path.symlink_metadata()
                 .is_ok_and(|m| m.is_file() && m.len() == intent.part_size)
@@ -2349,9 +2410,9 @@ impl OpenUnit {
     }
 }
 
-fn done_with(manifest: &Manifest, fingerprint_id: Option<String>) -> AttemptEnd {
+fn done_with(manifest_json: String, fingerprint_id: Option<String>) -> AttemptEnd {
     AttemptEnd::Done {
-        manifest_json: Some(serde_json::to_string(manifest).expect("Manifest serializes")),
+        manifest_json: Some(manifest_json),
         fingerprint_id,
     }
 }
@@ -2450,7 +2511,8 @@ fn dir_bytes(dir: &Path) -> u64 {
 /// The closing summary lines.
 pub fn summary_text(s: &Summary) -> String {
     let mut text = String::new();
-    let _ = write!(text, "{} archives: {} converted", s.units, s.committed);
+    let noun = if s.files { "files" } else { "archives" };
+    let _ = write!(text, "{} {noun}: {} converted", s.units, s.committed);
     if s.skipped_total() > 0 {
         let mut reasons: Vec<_> = s.skipped.iter().collect();
         reasons.sort();
@@ -2470,7 +2532,7 @@ pub fn summary_text(s: &Summary) -> String {
     if s.committed > 0 && s.bytes_before > 0 {
         let _ = write!(
             text,
-            "\nConverted archives: {} → {} ({:.1}%).",
+            "\nConverted {noun}: {} → {} ({:.1}%).",
             human_bytes(s.bytes_before),
             human_bytes(s.bytes_after),
             s.bytes_after as f64 * 100.0 / s.bytes_before as f64

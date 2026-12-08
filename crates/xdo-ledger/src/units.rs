@@ -176,6 +176,20 @@ impl Ledger {
         })
     }
 
+    /// Records a unit's source stamp again, after xdo itself changed only its ctime (a hard link
+    /// to it in staging, E9.1).
+    pub fn set_unit_stamp(&mut self, unit_id: i64, stamp: FileStamp) -> Result<()> {
+        self.write(|tx| {
+            let [size, mtime, dev, ino, ctime] = stamp.to_sql();
+            tx.execute(
+                "UPDATE units SET size = ?1, mtime_ns = ?2, dev = ?3, ino = ?4, ctime_ns = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![size, mtime, dev, ino, ctime, now_ms(), unit_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Returns a `done` task to `staged`, because its output is missing or does not match its
     /// manifest (E1.3). Returns false if the task was not `done`.
     pub fn redo_task(&mut self, task_id: i64) -> Result<bool> {

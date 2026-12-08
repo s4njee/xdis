@@ -1,7 +1,8 @@
 //! Job kinds (plan.md §4, "The Job trait"). So far: the worker side of `comics-avif` (E2.4), which
-//! encodes one chunk of pages. The `exec` job behind `xdo run command` (E9) and `xd` (E13) comes later.
+//! encodes one chunk of pages; and `exec`, one command per file, behind `xdo run command` (E9) and `xd` (E13).
 
 pub mod comics;
+pub mod exec;
 pub mod process;
 
 use std::sync::atomic::{AtomicBool, Ordering};

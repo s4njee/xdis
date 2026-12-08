@@ -1,0 +1,19 @@
+# A job for `xdo run command --job job.toml INPUT (--output DIR | --in-place)` (plan.md E9.1).
+# Each matching file is one task: it is copied to a worker (or linked, on this machine), the command
+# runs there with no shell, `verify` checks the result, and the output comes back and is published
+# without overwriting anything (or, --in-place with the same extension, replaces the input).
+
+kind = "command"
+# File-name globs (* and ?), case-insensitive.
+match = ["*.mkv", "*.mp4"]
+# The output's extension; leave it out to keep the input's.
+output_extension = "mkv"
+# {input} and {output} must be whole arguments.
+command = ["ffmpeg", "-hide_banner", "-nostdin", "-i", "{input}", "-c:v", "libsvtav1",
+           "-preset", "6", "-crf", "30", "-c:a", "copy", "{output}"]
+# A non-zero exit fails the task.
+verify = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", "{output}"]
+# Their paths and versions go into each worker's fingerprint (E8); a missing one stops a worker.
+tools = ["ffmpeg", "ffprobe"]
+# A task's deadline per GB of input, at least a minute: s, m or h.
+timeout_per_gb = "2h"

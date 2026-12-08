@@ -119,7 +119,7 @@ fn check_local(opts: &Options, spec: &WorkerSpec, session: &str, out: &mut impl 
         problems: Vec::new(),
     };
     let xs_rs = Some(opts.xs_rs.as_path()).filter(|p| p.is_file());
-    let started = Session::local_command(1, xs_rs).map(|cmd| start(cmd, &spec.name, session));
+    let started = Session::local_command(1, xs_rs, &[]).map(|cmd| start(cmd, &spec.name, session));
     match started {
         Ok(Ok((s, rx))) => match hello(s, &rx, &spec.name, out) {
             Ok((fp, _, mut s)) => {
@@ -177,7 +177,7 @@ fn check_ssh(
     if deployed.installed {
         let _ = writeln!(out, "  installed {}", deployed.exe);
     }
-    let script = worker_script(&deployed, Some(1), remote_xs_rs);
+    let script = worker_script(&deployed, Some(1), remote_xs_rs, &[]);
     match start(ssh.command(&script), &spec.name, session) {
         Ok((s, rx)) => match hello(s, &rx, &spec.name, out) {
             Ok((fp, scratch_root, mut s)) => {

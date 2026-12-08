@@ -25,6 +25,11 @@ pub mod exit {
     pub const INTERRUPTED: u8 = 130;
 }
 
+/// A mistake on the command line or in a job file: exit 2.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct UsageError(String);
+
 #[derive(Debug, Parser)]
 #[command(
     name = "xdo",
@@ -88,6 +93,12 @@ struct WorkerCmd {
     /// This host's xs-rs, reported in the fingerprint
     #[arg(long, value_name = "PATH")]
     xs_rs: Option<PathBuf>,
+    /// The run's job, which decides what the fingerprint covers
+    #[arg(long, default_value = "comics-avif")]
+    job: String,
+    /// A tool the job needs, for the fingerprint (exec jobs); repeatable
+    #[arg(long = "tool", value_name = "NAME")]
+    tools: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -100,17 +111,29 @@ struct RunArgs {
 enum Job {
     /// Convert the JPEG and PNG pages of CBZ/ZIP archives to AVIF
     ComicsAvif(ComicsAvifArgs),
+    /// Run a command from a job file on every matching file, one task per file (plan.md E9)
+    Command(CommandArgs),
+}
+
+#[derive(Debug, Args)]
+struct CommandArgs {
+    /// The job file: match globs, the command, verify, tools (see docs/job.example.toml)
+    #[arg(long = "job", value_name = "FILE")]
+    job_file: PathBuf,
+    #[command(flatten)]
+    run: ComicsAvifArgs,
 }
 
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("target").required(true).args(["in_place", "output"])))]
 struct ComicsAvifArgs {
-    /// A .cbz/.zip file, or a directory searched recursively
+    /// A file, or a directory searched recursively
     input: PathBuf,
-    /// Replace each archive at its own path once its replacement verifies (no backup)
+    /// Replace each file at its own path once its replacement verifies (no backup); a command
+    /// whose output has another extension writes beside its input instead
     #[arg(long)]
     in_place: bool,
-    /// Write converted archives under this directory instead
+    /// Write the results under this directory instead
     #[arg(long, value_name = "DIR")]
     output: Option<PathBuf>,
     /// Keep the original when the replacement is not smaller (requires --in-place)
@@ -121,7 +144,7 @@ struct ComicsAvifArgs {
     /// Abandon the unfinished run with these settings and start a new one
     #[arg(long)]
     fresh: bool,
-    /// Pages per task
+    /// Pages per task (comics-avif)
     #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u16).range(1..=256))]
     chunk_pages: u16,
     /// Most archives planned and staged at once (fewer are opened when the encoders have enough work)
@@ -155,13 +178,14 @@ pub fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            let code = if e.downcast_ref::<ConfigError>().is_some() {
-                exit::USAGE
-            } else if e.downcast_ref::<comics::NoWorkers>().is_some() {
-                exit::NO_WORKERS
-            } else {
-                exit::FAILED
-            };
+            let code =
+                if e.downcast_ref::<ConfigError>().is_some() || e.downcast_ref::<UsageError>().is_some() {
+                    exit::USAGE
+                } else if e.downcast_ref::<comics::NoWorkers>().is_some() {
+                    exit::NO_WORKERS
+                } else {
+                    exit::FAILED
+                };
             eprintln!("xdo: {e:#}");
             ExitCode::from(code)
         }
@@ -177,6 +201,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             slots: slots.max(1),
             scratch: w.scratch.clone(),
             xs_rs: w.xs_rs.clone(),
+            job: w.job.clone(),
+            tools: w.tools.clone(),
         });
     }
     let config = Config::load(cli.config.as_deref())?;
@@ -188,7 +214,17 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
     match cli.command {
         Command::Run(RunArgs {
             job: Job::ComicsAvif(args),
-        }) => comics_avif(&config, &db, args, cli.verbose),
+        }) => comics_avif(&config, &db, args, cli.verbose, crate::job::Job::Comics),
+        Command::Run(RunArgs {
+            job: Job::Command(args),
+        }) => {
+            let exec = crate::job::ExecJob::load(&args.job_file).map_err(|e| UsageError(format!("{e:#}")))?;
+            if args.run.smaller_only {
+                return Err(UsageError("--smaller-only is for comics-avif only".into()).into());
+            }
+            let job = crate::job::Job::Exec(std::sync::Arc::new(exec));
+            comics_avif(&config, &db, args.run, cli.verbose, job)
+        }
         Command::Runs => runs(&db),
         Command::Status { run } => status(&db, run.as_deref()),
         Command::Doctor { workers } => doctor(&config, &db, &workers),
@@ -257,7 +293,13 @@ fn worker_specs(
     Ok(specs)
 }
 
-fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs, verbose: bool) -> anyhow::Result<u8> {
+fn comics_avif(
+    config: &Config,
+    db: &Path,
+    args: ComicsAvifArgs,
+    verbose: bool,
+    job: crate::job::Job,
+) -> anyhow::Result<u8> {
     let input = args
         .input
         .canonicalize()
@@ -265,12 +307,20 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs, verbose: bool) 
     let meta = input
         .metadata()
         .with_context(|| format!("read input {}", input.display()))?;
-    if !(meta.is_dir() || (meta.is_file() && is_archive(&input))) {
+    let exec = match &job {
+        crate::job::Job::Exec(e) => Some(e.clone()),
+        crate::job::Job::Comics => None,
+    };
+    if !(meta.is_dir() || (meta.is_file() && (exec.is_some() || is_archive(&input)))) {
         bail!(
             "input must be a directory or a .cbz/.zip file: {}",
             input.display()
         );
     }
+    let extension = match &exec {
+        None => Some("cbz".to_string()),
+        Some(e) => e.output_extension.clone(),
+    };
     let output = args
         .output
         .as_deref()
@@ -285,16 +335,17 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs, verbose: bool) 
         if meta.is_dir() && nested(input_dir, out) {
             bail!("input and output directories must be separate (neither may contain the other)");
         }
-        if !meta.is_dir()
-            && out
-                .join(input.file_name().unwrap_or_default())
-                .with_extension("cbz")
-                == input
-        {
+        let target = out.join(input.file_name().unwrap_or_default());
+        let target = match &extension {
+            Some(ext) => target.with_extension(ext),
+            None => target,
+        };
+        if !meta.is_dir() && target == input {
             bail!("the output would replace the input: {}", input.display());
         }
     }
     let opts = comics::Options {
+        job: job.clone(),
         input: input.clone(),
         output: output.clone(),
         smaller_only: args.smaller_only,
@@ -325,11 +376,15 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs, verbose: bool) 
             );
         }
     }
+    let options = match &exec {
+        None => serde_json::json!({ "smaller_only": args.smaller_only }),
+        Some(e) => serde_json::json!({ "job_file": e.hash }),
+    };
     let spec = RunSpec {
-        job: comics::JOB.into(),
+        job: job.name().into(),
         input,
         output,
-        options: serde_json::json!({ "smaller_only": args.smaller_only }),
+        options,
     };
     let mut ledger = Ledger::open(db)?;
     let opened = ledger.open_run(&spec, args.fresh)?;

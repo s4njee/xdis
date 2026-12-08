@@ -19,6 +19,7 @@ use serde_json::Value;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use xdo_jobs::comics::{execute_chunk, Tools};
+use xdo_jobs::exec::ExecSpec;
 use xdo_jobs::{CancelToken, TaskError};
 use xdo_proto::{decode, encode, FromWorker, ToWorker, HEARTBEAT_SECS, PROTOCOL_VERSION};
 
@@ -32,6 +33,10 @@ pub struct WorkerArgs {
     pub scratch: Option<PathBuf>,
     /// This host's xs-rs, whose version goes into the fingerprint.
     pub xs_rs: Option<PathBuf>,
+    /// The run's job, which decides what the fingerprint covers.
+    pub job: String,
+    /// The tools an `exec` job names (E9.1).
+    pub tools: Vec<String>,
 }
 
 /// How often the worker checks whether its fingerprint changed (E8.5): `$XDO_FINGERPRINT_INTERVAL`
@@ -74,6 +79,8 @@ impl Out {
 struct Task {
     epoch: i64,
     job: String,
+    /// The `exec` job's spec; comics reads `task.json` from the input directory instead.
+    spec: serde_json::Value,
     input_dir: PathBuf,
     output_dir: PathBuf,
 }
@@ -134,6 +141,16 @@ fn run_task(
     match task.job.as_str() {
         crate::comics::JOB => {
             let manifest = execute_chunk(tools, &task.input_dir, &task.output_dir, cancel, progress)?;
+            Ok(serde_json::to_value(manifest).expect("manifest serializes"))
+        }
+        xdo_jobs::exec::JOB => {
+            let spec: ExecSpec = serde_json::from_value(task.spec.clone()).map_err(|e| {
+                TaskError::failed(
+                    xdo_jobs::FailureClass::Deterministic,
+                    format!("bad exec spec: {e}"),
+                )
+            })?;
+            let manifest = xdo_jobs::exec::execute(&spec, &task.input_dir, &task.output_dir, cancel)?;
             Ok(serde_json::to_value(manifest).expect("manifest serializes"))
         }
         other => Err(TaskError::failed(
@@ -211,21 +228,22 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
         Some(s) => s.session_dir.join("xdo-calibration"),
         None => std::env::temp_dir().join(format!("xdo-calibration-{}", std::process::id())),
     };
-    let fingerprint = crate::fingerprint::collect(&tools, args.xs_rs.as_deref(), &work);
+    let profile = crate::fingerprint::Profile::for_job(&args.job, &args.tools);
+    let fingerprint = crate::fingerprint::collect(&profile, args.xs_rs.as_deref(), &work);
     {
         // E8.5: recheck the cheap part now and then, and the whole fingerprint when that changed.
-        let (tools, xs_rs, tx) = (tools.clone(), args.xs_rs.clone(), tx.clone());
+        let (profile, xs_rs, tx) = (profile.clone(), args.xs_rs.clone(), tx.clone());
         let mut last_id = fingerprint.id.clone();
-        let mut last_state = crate::fingerprint::cheap_state(&tools, xs_rs.as_deref());
+        let mut last_state = crate::fingerprint::cheap_state(&profile, xs_rs.as_deref());
         let interval = fingerprint_interval();
         thread::spawn(move || loop {
             thread::sleep(interval);
-            let state = crate::fingerprint::cheap_state(&tools, xs_rs.as_deref());
+            let state = crate::fingerprint::cheap_state(&profile, xs_rs.as_deref());
             if state == last_state {
                 continue;
             }
             last_state = state;
-            let fp = crate::fingerprint::collect(&tools, xs_rs.as_deref(), &work);
+            let fp = crate::fingerprint::collect(&profile, xs_rs.as_deref(), &work);
             if fp.id != last_id {
                 last_id = fp.id.clone();
                 if tx.send(Input::Fingerprint(fp.to_json())).is_err() {
@@ -320,19 +338,20 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
             Input::Line(line) => match decode::<ToWorker>(&line) {
                 Err(e) => break format!("protocol error: {e}"),
                 Ok(ToWorker::Hello { .. }) => break "protocol error: a second hello".into(),
-                // The job reads its spec from the input directory (`task.json`); the copy in the
-                // message is for logs and checks.
+                // A comics chunk's spec is also in its input directory (`task.json`); an exec
+                // task's is only in the message.
                 Ok(ToWorker::RunTask {
                     task_id,
                     epoch,
                     job,
-                    spec: _,
+                    spec,
                     input_dir,
                     output_dir,
                 }) => {
                     let task = Task {
                         epoch,
                         job,
+                        spec,
                         input_dir: input_dir.into(),
                         output_dir: output_dir.into(),
                     };

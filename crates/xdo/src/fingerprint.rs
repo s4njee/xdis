@@ -13,7 +13,7 @@
 //! - `calibration.<image>`: the xxh3 of each calibration image's output (E8.1), or the error.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -94,7 +94,14 @@ pub struct Difference {
 fn severity(field: &str, worker: Option<&str>) -> Severity {
     match field {
         "proto" => Severity::Blocking,
-        "tool.avifenc" | "tool.avifdec" if worker.is_none_or(|w| w == MISSING) => Severity::Blocking,
+        // Every tool a job needs; magick is only the gray-ICC fallback's.
+        f if f.starts_with("tool.")
+            && !f.ends_with(".version")
+            && f != "tool.magick"
+            && worker.is_none_or(|w| w == MISSING) =>
+        {
+            Severity::Blocking
+        }
         "os" | "kernel" | "cpu" => Severity::Info,
         _ => Severity::Confirm,
     }
@@ -227,21 +234,73 @@ fn mtime(path: &Path) -> String {
 
 /// The fingerprint without calibration, plus the modification times of the tools and profile:
 /// cheap to compute, and different whenever an upgrade could have changed the output (E8.5).
-pub fn cheap_state(tools: &Tools, xs_rs: Option<&Path>) -> String {
-    let fields = fields(tools, xs_rs);
+pub fn cheap_state(profile: &Profile, xs_rs: Option<&Path>) -> String {
+    let fields = fields(profile, xs_rs);
     let mut state = serde_json::to_string(&fields).expect("a string map serializes");
-    for tool in [&tools.avifenc, &tools.avifdec, &tools.magick] {
+    let tools: Vec<OsString> = match profile {
+        Profile::Comics(tools) => vec![tools.avifenc.clone(), tools.avifdec.clone(), tools.magick.clone()],
+        Profile::Exec { tools } => tools.iter().map(OsString::from).collect(),
+    };
+    for tool in &tools {
         if let Some(p) = resolve(tool) {
             state.push_str(&mtime(&p));
         }
     }
-    if let Ok(p) = srgb_profile() {
-        state.push_str(&mtime(&p));
+    if matches!(profile, Profile::Comics(_)) {
+        if let Ok(p) = srgb_profile() {
+            state.push_str(&mtime(&p));
+        }
     }
     state
 }
 
-fn fields(tools: &Tools, xs_rs: Option<&Path>) -> BTreeMap<String, String> {
+/// What a worker's fingerprint covers: the job's tools.
+#[derive(Debug, Clone)]
+pub enum Profile {
+    /// avifenc, avifdec and magick, the sRGB profile, and calibration output (E8.1).
+    Comics(Tools),
+    /// The tools an `exec` job names: their paths and versions only (E9.1, E13.8).
+    Exec { tools: Vec<String> },
+}
+
+impl Profile {
+    /// The worker's profile for `job`, from `xdo worker --job … --tool …`.
+    pub fn for_job(job: &str, tools: &[String]) -> Profile {
+        if job == xdo_jobs::exec::JOB {
+            Profile::Exec {
+                tools: tools.to_vec(),
+            }
+        } else {
+            Profile::Comics(Tools::from_env())
+        }
+    }
+}
+
+/// The first line `<tool> --version` prints, or `<tool> -version` (ffmpeg's spelling), when it
+/// succeeds.
+fn version_line(path: &Path) -> String {
+    for flag in ["--version", "-version"] {
+        let mut cmd = Command::new(path);
+        cmd.arg(flag);
+        let Ok(out) = process::run_unchecked(&mut cmd, &CancelToken::new()) else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_string();
+        }
+    }
+    "unknown".into()
+}
+
+fn fields(profile: &Profile, xs_rs: Option<&Path>) -> BTreeMap<String, String> {
     let mut f = BTreeMap::new();
     f.insert("proto".into(), PROTOCOL_VERSION.to_string());
     f.insert("xdo.version".into(), env!("CARGO_PKG_VERSION").into());
@@ -252,6 +311,24 @@ fn fields(tools: &Tools, xs_rs: Option<&Path>) -> BTreeMap<String, String> {
         output("uname", &["-sr"]).unwrap_or_else(|| "unknown".into()),
     );
     f.insert("cpu".into(), cpu_model());
+    let tools = match profile {
+        Profile::Comics(tools) => tools,
+        Profile::Exec { tools } => {
+            for name in tools {
+                match resolve(OsStr::new(name)) {
+                    Some(path) => {
+                        f.insert(format!("tool.{name}.version"), version_line(&path));
+                        f.insert(format!("tool.{name}"), path.display().to_string());
+                    }
+                    None => {
+                        f.insert(format!("tool.{name}"), MISSING.into());
+                    }
+                }
+            }
+            xs_rs_field(&mut f, xs_rs);
+            return f;
+        }
+    };
     for (name, tool) in [
         ("avifenc", &tools.avifenc),
         ("avifdec", &tools.avifdec),
@@ -281,20 +358,26 @@ fn fields(tools: &Tools, xs_rs: Option<&Path>) -> BTreeMap<String, String> {
         Err(e) => e,
     };
     f.insert("profile".into(), profile);
+    xs_rs_field(&mut f, xs_rs);
+    f
+}
+
+fn xs_rs_field(f: &mut BTreeMap<String, String>, xs_rs: Option<&Path>) {
     if let Some(xs) = xs_rs {
         let version = output(xs, &["--version"])
             .map(|v| v.split("; ").next().unwrap_or("").to_string())
             .unwrap_or_else(|| MISSING.into());
         f.insert("xs-rs".into(), version);
     }
-    f
 }
 
-/// The full fingerprint, calibration included; `work` is a scratch directory for it.
-pub fn collect(tools: &Tools, xs_rs: Option<&Path>, work: &Path) -> Fingerprint {
-    let mut f = fields(tools, xs_rs);
-    for (name, hash) in calibrate(tools, work, &CancelToken::new()) {
-        f.insert(format!("calibration.{name}"), hash);
+/// The full fingerprint, calibration included for comics; `work` is a scratch directory for it.
+pub fn collect(profile: &Profile, xs_rs: Option<&Path>, work: &Path) -> Fingerprint {
+    let mut f = fields(profile, xs_rs);
+    if let Profile::Comics(tools) = profile {
+        for (name, hash) in calibrate(tools, work, &CancelToken::new()) {
+            f.insert(format!("calibration.{name}"), hash);
+        }
     }
     Fingerprint::new(f)
 }
@@ -375,10 +458,37 @@ mod tests {
             avifdec: "/nonexistent/avifdec".into(),
             magick: "/nonexistent/magick".into(),
         };
-        let f = collect(&tools, None, &dir.path().join("cal"));
+        let comics = Profile::Comics(tools);
+        let f = collect(&comics, None, &dir.path().join("cal"));
         assert_eq!(f.fields["tool.avifenc"], MISSING);
         assert!(f.fields["calibration.color.jpg"].starts_with("error: "));
         assert_eq!(f.fields["xdo.git"], env!("XDO_GIT_REV"));
-        assert!(!cheap_state(&tools, None).is_empty());
+        assert!(!cheap_state(&comics, None).is_empty());
+
+        // An exec job's fingerprint covers its tools only, with no calibration.
+        let exec = Profile::for_job("exec", &["sh".into(), "no-such-tool-xdo".into()]);
+        let f = collect(&exec, None, &dir.path().join("cal"));
+        assert!(f.fields["tool.sh"].ends_with("/sh"), "{:?}", f.fields);
+        assert_eq!(f.fields["tool.no-such-tool-xdo"], MISSING);
+        assert!(!f
+            .fields
+            .keys()
+            .any(|k| k.starts_with("calibration.") || k == "tool.avifenc"));
+        let base = Fingerprint::new(
+            f.fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        if k == "tool.no-such-tool-xdo" {
+                            "/bin/x".into()
+                        } else {
+                            v.clone()
+                        },
+                    )
+                })
+                .collect(),
+        );
+        assert_eq!(worst(&compare(&base, &f)), Some(Severity::Blocking));
     }
 }

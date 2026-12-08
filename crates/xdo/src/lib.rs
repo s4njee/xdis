@@ -7,6 +7,7 @@ pub mod display;
 pub mod doctor;
 pub mod fingerprint;
 pub mod guard;
+pub mod job;
 pub mod paths;
 pub mod remote;
 pub mod session;
