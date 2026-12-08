@@ -1,17 +1,27 @@
 //! Moving task inputs and outputs between the coordinator and workers (plan.md E4). The scheduler
-//! sees only this trait. [`LocalTransport`] moves nothing: the local worker reads and writes the
-//! coordinator's staging directly. `XsRsTransport`, which runs the xs-rs CLI, arrives with step 5.
+//! sees only the [`Transport`] trait. [`LocalTransport`] moves nothing: the local worker reads and
+//! writes the coordinator's staging directly. [`XsRsTransport`] runs the xs-rs CLI, one process
+//! per batch.
+//!
+//! Paths: a task's directories are given relative to the coordinator's staging root
+//! (`<run>/units`): `<unit>/tasks/<idx>` for its input and `<unit>/incoming/<idx>` for its output. A
+//! remote worker keeps the same relative layout under its session scratch: `<scratch>/in/...` and
+//! `<scratch>/out/...`.
+
+mod xsrs;
 
 use std::path::{Path, PathBuf};
 
-/// One task's directories on the coordinator.
+pub use xsrs::XsRsTransport;
+
+/// One task's directories, relative to the staging root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskDirs {
     pub task_id: i64,
-    /// The task input in staging: `units/<unit>/tasks/<idx>`.
+    /// `<unit>/tasks/<idx>`
     pub input: PathBuf,
-    /// Where its output lands on the coordinator, unverified: `units/<unit>/incoming/<idx>`.
-    pub incoming: PathBuf,
+    /// `<unit>/incoming/<idx>`
+    pub output: PathBuf,
 }
 
 /// The same task's directories as the worker sees them.
@@ -28,26 +38,38 @@ pub enum Outcome {
     Failed(String),
     Cancelled,
     /// The transfer may or may not have happened; the task's files must be checked, never trusted.
-    Unknown,
+    Unknown(String),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("path is not valid UTF-8, which the control protocol needs: {0}")]
     NotUtf8(PathBuf),
+    #[error("the worker has not reported its scratch directory")]
+    NoScratch,
 }
 
-pub trait Transport: Send {
-    /// True when the worker shares the coordinator's filesystem, so `push` and `pull` are no-ops
-    /// and the task skips the `pushing` and `pulling` states.
+pub trait Transport: Send + Sync {
+    /// True when the worker shares the coordinator's filesystem, so `push` and `pull` are not
+    /// needed and the task skips the `pushing` and `pulling` states.
     fn is_local(&self) -> bool;
-    fn worker_dirs(&self, task: &TaskDirs) -> Result<WorkerDirs, Error>;
-    fn push(&mut self, batch: &[TaskDirs]) -> Vec<(i64, Outcome)>;
-    fn pull(&mut self, batch: &[TaskDirs]) -> Vec<(i64, Outcome)>;
+    /// Where the worker reads the task's input and writes its output. `scratch` is the session's
+    /// scratch root from `hello_ack` (remote workers only).
+    fn worker_dirs(&self, scratch: Option<&str>, task: &TaskDirs) -> Result<WorkerDirs, Error>;
+    /// Copies each task's input directory (every file in it) to the worker.
+    fn push(&self, scratch: &str, batch: &[TaskDirs]) -> Vec<(i64, Outcome)>;
+    /// Copies the named files of each task's output (relative to its output directory) back into
+    /// staging. Every file is checked by the caller afterwards (E4.4).
+    fn pull(&self, scratch: &str, batch: &[(TaskDirs, Vec<String>)]) -> Vec<(i64, Outcome)>;
+    /// Stops every transfer in progress; they return `Cancelled`.
+    fn cancel_all(&self);
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalTransport;
+/// The local worker reads and writes staging in place.
+#[derive(Debug, Clone)]
+pub struct LocalTransport {
+    pub root: PathBuf,
+}
 
 fn utf8(path: &Path) -> Result<String, Error> {
     path.to_str()
@@ -60,56 +82,55 @@ impl Transport for LocalTransport {
         true
     }
 
-    fn worker_dirs(&self, task: &TaskDirs) -> Result<WorkerDirs, Error> {
+    fn worker_dirs(&self, _scratch: Option<&str>, task: &TaskDirs) -> Result<WorkerDirs, Error> {
         Ok(WorkerDirs {
-            input: utf8(&task.input)?,
-            output: utf8(&task.incoming)?,
+            input: utf8(&self.root.join(&task.input))?,
+            output: utf8(&self.root.join(&task.output))?,
         })
     }
 
-    fn push(&mut self, batch: &[TaskDirs]) -> Vec<(i64, Outcome)> {
+    fn push(&self, _scratch: &str, batch: &[TaskDirs]) -> Vec<(i64, Outcome)> {
         batch.iter().map(|t| (t.task_id, Outcome::Success)).collect()
     }
 
-    fn pull(&mut self, batch: &[TaskDirs]) -> Vec<(i64, Outcome)> {
-        batch.iter().map(|t| (t.task_id, Outcome::Success)).collect()
+    fn pull(&self, _scratch: &str, batch: &[(TaskDirs, Vec<String>)]) -> Vec<(i64, Outcome)> {
+        batch.iter().map(|(t, _)| (t.task_id, Outcome::Success)).collect()
     }
+
+    fn cancel_all(&self) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn task() -> TaskDirs {
+        TaskDirs {
+            task_id: 3,
+            input: "9/tasks/3".into(),
+            output: "9/incoming/3".into(),
+        }
+    }
+
     #[test]
     fn local_transport_hands_out_staging_paths() {
-        let mut t = LocalTransport;
-        let task = TaskDirs {
-            task_id: 3,
-            input: "/lib/.xdo/t/3".into(),
-            incoming: "/lib/.xdo/i/3".into(),
+        let t = LocalTransport {
+            root: "/lib/.xdo/runs/r/units".into(),
         };
-        let dirs = t.worker_dirs(&task).unwrap();
-        assert_eq!(
-            (dirs.input.as_str(), dirs.output.as_str()),
-            ("/lib/.xdo/t/3", "/lib/.xdo/i/3")
-        );
-        assert_eq!(t.push(std::slice::from_ref(&task)), [(3, Outcome::Success)]);
-        assert_eq!(t.pull(&[task]), [(3, Outcome::Success)]);
+        let dirs = t.worker_dirs(None, &task()).unwrap();
+        assert_eq!(dirs.input, "/lib/.xdo/runs/r/units/9/tasks/3");
+        assert_eq!(dirs.output, "/lib/.xdo/runs/r/units/9/incoming/3");
+        assert_eq!(t.push("", &[task()]), [(3, Outcome::Success)]);
+        assert_eq!(t.pull("", &[(task(), vec![])]), [(3, Outcome::Success)]);
         assert!(t.is_local());
     }
 
     #[test]
     fn non_utf8_paths_are_refused() {
         use std::os::unix::ffi::OsStrExt;
-        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/lib/\xff"));
-        let task = TaskDirs {
-            task_id: 1,
-            input: bad.clone(),
-            incoming: bad,
+        let t = LocalTransport {
+            root: PathBuf::from(std::ffi::OsStr::from_bytes(b"/lib/\xff")),
         };
-        assert!(matches!(
-            LocalTransport.worker_dirs(&task),
-            Err(Error::NotUtf8(_))
-        ));
+        assert!(matches!(t.worker_dirs(None, &task()), Err(Error::NotUtf8(_))));
     }
 }

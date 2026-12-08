@@ -362,23 +362,27 @@ Port the behavior of `czbtoavif.rs`. Where this section and the reference differ
   - Push: `<staging-root>/` → `<host>:<scratch>/in/`. Pull: `<host>:<scratch>/out/` → `<staging-root>/incoming/`.
   - The NUL-separated list names **every file** individually, relative to the source root, and never a
     directory.
-  - Parse stdout as JSON lines (`progress`, `file`, `complete`, plus `error` once XDO-02 lands). Drain stderr
-    separately into the log.
+  - Read the JSON lines (`progress`, `file`, `complete`, plus `error` once XDO-02 lands) from **stderr**, where
+    xs-rs writes them between its text messages (xsyncv4 `docs/json.md`); keep the other lines for the log.
   - Exit 0 means every listed file arrived. For exit 23 or 24, or an `error` record, check each task in the batch
     against its manifest, and mark only the incomplete tasks `Failed`. Exit 20 after xdo's own SIGTERM is
     `Cancelled`. Any other code, or a missing `complete` record, makes every task in the batch `Unknown`.
 - **E4.2: Headless ssh with an owned control master.** As the operator, I want transfers to start fast and never
   prompt.
   *AC:*
-  - For each ssh worker, the coordinator starts `ssh -MNf -o ControlPath=<private sock> -o BatchMode=yes <host>`.
-  - It writes a private ssh config with that `ControlPath`, `BatchMode yes`, `StrictHostKeyChecking yes` and
-    `ServerAliveInterval 5`. That config is used for xs-rs (`-e "ssh -F …"`) and for the worker channel.
+  - For each ssh worker, the coordinator writes a private ssh config with `ControlMaster auto`, a private
+    `ControlPath`, `ControlPersist 60`, `BatchMode yes`, `StrictHostKeyChecking yes` and `ServerAliveInterval 5`,
+    then `Include ~/.ssh/config`. That config is used for the probe and deploy, xs-rs (`-e "ssh -F …"`) and the
+    worker channel. *As built:* there is no separate `ssh -MNf`: the first connection becomes the master, a
+    master that died is replaced by the next connection, and one left by a killed coordinator exits a minute
+    after its last use.
   - On exit it stops the master (`ssh -O exit`).
-  - If the master dies, it is restarted with backoff, and transfers in flight fail as `transient`.
+  - If the link dies, the session is lost (E5.4), and transfers in flight are cancelled and their tasks requeued.
   - A test with an unknown host key fails within 1 s, without a prompt.
 - **E4.3: Batching and prefetch.** As the operator, I want remote slots never to wait on the network.
   *AC:* each remote worker has a prefetch target of `ceil(slots × 1.5)` tasks either pushed or queued. Ready tasks
-  for one worker are batched (up to 32, or whatever is ready within 200 ms) into one push. At most 2 pushes and
+  for one worker are batched (up to 32, or whatever is ready within 200 ms) into one push. *As built:* a push
+  takes whatever is ready at that moment, without waiting 200 ms. At most 2 pushes and
   2 pulls are in flight per worker. With the real 1 GbE link and a fake encoder that sleeps 2 s per page,
   apollo's slot utilization stays at or above 95% (measured from heartbeats).
 - **E4.4: Verify before trusting.** As the operator, I want corrupted transfers caught.
@@ -687,6 +691,12 @@ Stories:
     needs Apple's SDK. So the coordinator pushes the source tree at its own git revision to the Mac, runs
     `cargo build --release` there (cargo is installed), and caches the result as `xdo-<git-rev>`.
   - An xdo version mismatch therefore cannot happen by accident. E8 still checks it.
+  - *As built* (`crates/xdo/src/remote.rs`): the binary is `xdo-<version>-<first 12 hex of the executable's
+    xxh3-128>`; a source build is `xdo-<version>-src<first 12 hex of the source tree's hash>`, built with the
+    worker's `~/.cargo/bin/cargo` (or `cargo`) into a shared `<scratch>/src/target`. The source tree is
+    `$XDO_SOURCE_DIR`, or the tree this build came from if it still exists. `XDO_DEPLOY=source` forces a source
+    build. Build the coordinator with `cargo build --release --target x86_64-unknown-linux-musl`, so the copy
+    it pushes to apollo is static.
   - The binary name collides with the Arch `xdo` package (an X11 window tool). Run it from the explicit path,
     never through `PATH`.
 
@@ -713,8 +723,9 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** steps 1–4 are implemented, except for the manual host setup (E0.2, E0.3), which
-waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01). `scripts/check.sh` passes.
+**Status (2026-12-08):** steps 1–5 are implemented, except for the manual host setup (E0.2, E0.3), which
+waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01), and the parts of step 5 that need a
+second host (listed in the step 5 notes). `scripts/check.sh` passes.
 
 Step 2 notes, for whoever continues:
 - `xdo run comics-avif` converts on this machine: `crates/xdo/src/comics.rs` (driver), `crates/xdo-zip` (plan,
@@ -755,6 +766,29 @@ Step 4 notes:
   against their manifests when their unit is reopened, and damaged ones are encoded again; done chunks the
   ledger does not know are adopted when their task comes up; staging of settled units is removed.
 
+Step 5 notes:
+- ssh workers come from `xdo.toml`; `--worker NAME` (repeatable) picks some. A worker is reached, given xdo
+  (E11.1) and started on its own thread (`connect_remote` in `comics.rs`), so an unreachable host never holds up
+  the run. It is retried every 5 s, doubling to 60 s, for as long as the run lasts (E5.4); the local worker keeps
+  the five-failures limit.
+- Pipeline (E4.3, E4.4): a remote task is leased as `pushing`, pushed in a batch, sent as `run_task`
+  (`queued`), and on `task_done` pulled (`pulling`, the files named by the worker's manifest plus
+  `manifest.json`), then checked against the manifest exactly as local output is. At most 2 pushes and 2 pulls
+  per worker; each runs on its own thread and reports as an event. An `Unknown` transfer is only trusted if the
+  check passes. `release` follows every pull and every failure, and a draining remote worker waits for its
+  releases before it exits, because exiting deletes its scratch.
+- `XDO_SSH` replaces the ssh client. The end-to-end tests in `crates/xdo/tests/comics.rs` (section "ssh
+  workers") use a stand-in that runs the "remote" side here, with the real xs-rs; they cover the deploy, a
+  remote-only run, both workers together, an unreachable host, a worker killed mid-run (reconnected), and Ctrl-C
+  once and twice. They skip without `~/.local/bin/xs-rs` (or `XDO_TEST_XS_RS`).
+- xs-rs writes its JSON records on stderr; `~/.local/bin/xs-rs` is still `xs-rs-xdo-1` (f8759509), from before
+  the XDO-02 commit, so pushes have no `file` records and failures no `error` records. xdo needs neither.
+- Not done, needing a reachable second host: E3.2's test with real ssh, E4.3's utilization measurement, E5.4's
+  link-drop test with real ssh, the macOS source build (written, never run), and E12.2's fault injection beyond
+  killing the worker. The unknown-host-key test (E4.2) uses this machine's sshd and passes in well under 1 s.
+- On this machine `/tmp` is a tmpfs with a per-user quota that other sessions nearly fill; when it runs out,
+  tests fail with "ledger database error: disk I/O error". Run `TMPDIR=$PWD/target/tmp scripts/check.sh` then.
+
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
    - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
@@ -766,8 +800,8 @@ Step 4 notes:
 3. *Done.* **E3 plus E4.1 (LocalTransport) plus E5**: a real local worker process with leases. **E7** goes in now, not
    later, because every later piece must respect the drain and abort states.
 4. *Done.* **E6** (commit intents) and **E1.3** (reconcile), with fault injection.
-5. **E4.2–E4.4** (XsRsTransport), after XDO-01 and XDO-02 land in xsyncv4, then **E11** (self-deploy) and
-   **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
+5. *Done, except what needs a second host.* **E4.2–E4.4** (XsRsTransport), after XDO-01 and XDO-02 land in
+   xsyncv4, then **E11** (self-deploy) and **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
 6. **E8**: mismatch detection and prompts.
 7. **E10**: the display and the remaining commands.
 8. **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.

@@ -669,6 +669,11 @@ fn random_interrupts_always_resume() {
             ],
             &[("XDO_FAKE_SLEEP", "0.05"), ("XDO_FAKE_LOG", log_s)],
         );
+        // xdo handles signals from the moment it holds the run lock; earlier, a Ctrl-C kills it
+        // outright, before it has done anything.
+        while !env.lib().join(".xdo/lock").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         std::thread::sleep(std::time::Duration::from_millis(50 + next(600)));
         let times = 1 + next(3) as usize;
         signal(&child, times, next(200));
@@ -802,7 +807,9 @@ fn a_source_changed_during_a_commit_is_left_alone() {
 fn a_damaged_done_chunk_is_encoded_again() {
     let env = Env::new();
     for i in 0..3 {
-        book(&env.lib().join(format!("Book {i}.cbz")), 6);
+        // Seven chunks each: the drain below finishes at most five, so Book 0 stays open with
+        // done chunks in staging, however the threads are scheduled.
+        book(&env.lib().join(format!("Book {i}.cbz")), 14);
     }
     let log = env.path().join("encodes.log");
     let log_s = log.to_str().unwrap();
@@ -815,7 +822,7 @@ fn a_damaged_done_chunk_is_encoded_again() {
         "2",
     ];
     let child = env.start(&args, &[SLOW[0], ("XDO_FAKE_LOG", log_s)]);
-    while encodes(&log) < 6 {
+    while encodes(&log) < 4 {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     signal(&child, 1, 0);
@@ -847,7 +854,7 @@ fn a_damaged_done_chunk_is_encoded_again() {
         &[("XDO_FAKE_LOG", log_s)],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert_all_converted(&env, 3, 6);
+    assert_all_converted(&env, 3, 14);
     for i in 0..3 {
         for (name, data) in members(&env.lib().join(format!("Book {i}.cbz"))) {
             assert_ne!(data, b"bit rot", "{name} was packed from a damaged chunk");
@@ -857,4 +864,266 @@ fn a_damaged_done_chunk_is_encoded_again() {
         encodes(&log) >= before + 2 * damaged.min(1),
         "damaged chunks were not encoded again"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// ssh workers (plan.md §6 step 5), with a stand-in for ssh that runs the "remote" side on this
+// machine, so the real xs-rs, the deploy and the worker channel are all exercised. Skipped (with a
+// note) where `~/.local/bin/xs-rs` is missing; set `XDO_TEST_XS_RS` to use another build.
+
+const FAKE_SSH: &str = r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -F|-o|-O|-p|-l|-i|-c|-S|-E|-b|-J|-L|-R|-D|-W|-w|-m|-e) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] && shift
+[ $# -eq 0 ] && exit 0
+exec sh -c "$*"
+"#;
+
+fn xs_rs() -> Option<PathBuf> {
+    let path = std::env::var_os("XDO_TEST_XS_RS")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/bin/xs-rs")))?;
+    path.is_file().then_some(path)
+}
+
+/// An environment with a local worker (1 slot) and an ssh worker `far` (2 slots) whose scratch is
+/// `<env>/remote`. `None` when there is no xs-rs to test with.
+fn remote_env() -> Option<Env> {
+    let Some(xs) = xs_rs() else {
+        eprintln!("skipped: no xs-rs");
+        return None;
+    };
+    let env = Env::new();
+    script(&env.path().join("fakessh"), FAKE_SSH);
+    std::fs::write(
+        env.path().join("xdo.toml"),
+        format!(
+            "[coordinator]\nxs_rs_path = \"{xs}\"\n\n\
+             [[worker]]\nname = \"local\"\nkind = \"local\"\nslots = 1\n\n\
+             [[worker]]\nname = \"far\"\nkind = \"ssh\"\nhost = \"fakehost\"\nslots = 2\n\
+             scratch = \"{remote}\"\nxs_rs_path = \"{xs}\"\n",
+            xs = xs.display(),
+            remote = env.path().join("remote").display()
+        ),
+    )
+    .unwrap();
+    Some(env)
+}
+
+fn ssh_vars(env: &Env) -> (&'static str, String) {
+    ("XDO_SSH", env.path().join("fakessh").display().to_string())
+}
+
+/// Encodes the ssh worker ran: their inputs are in its scratch.
+fn remote_encodes(env: &Env, log: &Path) -> usize {
+    let remote = env.path().join("remote").display().to_string();
+    std::fs::read_to_string(log).map_or(0, |s| s.lines().filter(|l| l.starts_with(&remote)).count())
+}
+
+/// Files left in the ssh worker's scratch, other than its xdo builds and run locks.
+fn remote_leftovers(env: &Env) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![env.path().join("remote")];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = e.path();
+            if e.file_type().unwrap().is_dir() {
+                if e.file_name() != "bin" {
+                    dirs.push(path);
+                }
+            } else if e.file_name() != "worker.lock" {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn an_ssh_worker_converts_alone_and_alongside_the_local_one() {
+    let Some(env) = remote_env() else { return };
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 5);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let (k, v) = ssh_vars(&env);
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+
+    // Only the ssh worker: xdo is installed in its scratch, and every page is encoded there.
+    let mut only_far = args.to_vec();
+    only_far.extend(["--worker", "far"]);
+    let out = env.xdo(&only_far, &[(k, &v), ("XDO_FAKE_LOG", log_s)]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("Installed xdo on worker far: "), "{err}");
+    assert!(err.contains("Worker far connected: 2 slots."), "{err}");
+    assert_all_converted(&env, 3, 5);
+    assert_eq!(encodes(&log), 3 * 6);
+    assert_eq!(
+        remote_encodes(&env, &log),
+        3 * 6,
+        "every page was encoded remotely"
+    );
+    assert!(remote_leftovers(&env).is_empty(), "{:?}", remote_leftovers(&env));
+    let installed: Vec<_> = std::fs::read_dir(env.path().join("remote/bin"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(installed.len(), 1, "{installed:?}");
+    assert!(installed[0].starts_with("xdo-"), "{installed:?}");
+
+    // Both workers, slowly enough that both get work. xdo is already there.
+    for i in 3..8 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 5);
+    }
+    std::fs::remove_file(&log).unwrap();
+    let out = env.xdo(&args, &[(k, &v), ("XDO_FAKE_LOG", log_s), SLOW[0]]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains("Installed xdo"), "{err}");
+    assert_all_converted(&env, 8, 5);
+    assert_eq!(encodes(&log), 5 * 6);
+    let remote = remote_encodes(&env, &log);
+    assert!(
+        remote > 0 && remote < 5 * 6,
+        "{remote} of 30 pages were encoded remotely"
+    );
+    assert!(remote_leftovers(&env).is_empty(), "{:?}", remote_leftovers(&env));
+}
+
+#[test]
+fn an_unreachable_ssh_worker_does_not_hold_up_the_run() {
+    let Some(env) = remote_env() else { return };
+    script(
+        &env.path().join("fakessh"),
+        "#!/bin/sh\necho 'ssh: connect to host fakehost port 22: Connection refused' >&2\nexit 255\n",
+    );
+    for i in 0..2 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 3);
+    }
+    let (k, v) = ssh_vars(&env);
+    let started = std::time::Instant::now();
+    let out = env.xdo(&["run", "comics-avif", "library", "--in-place"], &[(k, &v)]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("Worker far unavailable: ") && err.contains("Connection refused"),
+        "{err}"
+    );
+    assert!(err.contains("trying again in 5 s"), "{err}");
+    assert_all_converted(&env, 2, 3);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// The processes of the ssh worker `far`: with the stand-in for ssh, the worker itself.
+fn remote_workers(env: &Env) -> Vec<u32> {
+    let needle = format!("--scratch\0{}", env.path().join("remote").display());
+    env.processes()
+        .into_iter()
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        })
+        .collect()
+}
+
+#[test]
+fn a_lost_ssh_worker_is_reconnected_and_the_run_completes() {
+    let Some(env) = remote_env() else { return };
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 6);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let (k, v) = ssh_vars(&env);
+    let child = env.start(
+        &[
+            "run",
+            "comics-avif",
+            "library",
+            "--in-place",
+            "--chunk-pages",
+            "2",
+            "--worker",
+            "far",
+        ],
+        &[(k, &v), ("XDO_FAKE_LOG", log_s), SLOW[0]],
+    );
+    while encodes(&log) < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The link drops: the worker's channel closes mid-task.
+    let workers = remote_workers(&env);
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(workers[0] as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let (code, err, _) = finish(child);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("Worker far lost ("), "{err}");
+    assert!(err.contains("trying again in 5 s"), "{err}");
+    assert_eq!(err.matches("Worker far connected").count(), 2, "{err}");
+    assert_all_converted(&env, 3, 6);
+    assert!(env.wait_for_no_processes(5).is_empty(), "processes left");
+    assert!(remote_leftovers(&env).is_empty(), "{:?}", remote_leftovers(&env));
+}
+
+#[test]
+fn ctrl_c_with_an_ssh_worker_drains_or_aborts_cleanly() {
+    for times in [1, 2] {
+        let Some(env) = remote_env() else { return };
+        for i in 0..4 {
+            book(&env.lib().join(format!("Book {i}.cbz")), 6);
+        }
+        let log = env.path().join("encodes.log");
+        let log_s = log.to_str().unwrap();
+        let (k, v) = ssh_vars(&env);
+        let args = [
+            "run",
+            "comics-avif",
+            "library",
+            "--in-place",
+            "--chunk-pages",
+            "2",
+        ];
+        let child = env.start(&args, &[(k, &v), ("XDO_FAKE_LOG", log_s), SLOW[0]]);
+        while remote_encodes(&env, &log) < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        signal(&child, times, 300);
+        let (code, err, took) = finish(child);
+        assert_eq!(code, Some(130), "{err}");
+        assert!(
+            took < std::time::Duration::from_secs(8),
+            "{times} Ctrl-C took {took:?}"
+        );
+        let left = env.wait_for_no_processes(5);
+        assert!(left.is_empty(), "processes left after {times} Ctrl-C: {left:?}");
+
+        let out = env.xdo(&args, &[(k, &v), ("XDO_FAKE_LOG", log_s)]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert_all_converted(&env, 4, 6);
+        if times == 1 {
+            // A drain keeps every finished chunk, pulled from the ssh worker too.
+            assert_eq!(encodes(&log), 4 * 7, "{err}");
+        }
+        assert!(remote_leftovers(&env).is_empty(), "{:?}", remote_leftovers(&env));
+    }
 }

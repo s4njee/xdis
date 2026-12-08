@@ -1,6 +1,8 @@
-//! The coordinator's end of a worker session (plan.md E3, E5.2): the worker process, its control
-//! channel, and a thread that turns its stdout into events. The worker runs in its own process
-//! group, so the terminal's Ctrl-C reaches only the coordinator (E7.2).
+//! The coordinator's end of a worker session (plan.md E3, E5.2): the worker process (or the ssh
+//! client that runs it remotely), its control channel, and a thread that turns its stdout into
+//! events. The process runs in its own process group, so the terminal's Ctrl-C reaches only the
+//! coordinator (E7.2). A remote worker sees its stdin close when the ssh client exits or the link
+//! drops, and stops itself (E3.2).
 
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::os::unix::process::CommandExt;
@@ -33,18 +35,23 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts `xdo worker --stdio` on this host and says hello. `on_event` runs on the reader
-    /// thread for every message, then once with `Gone`.
-    pub fn spawn_local(
+    /// Starts `xdo worker --stdio` on this host.
+    pub fn local_command(slots: usize) -> io::Result<Command> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.args(["worker", "--stdio", "--slots", &slots.to_string()]);
+        Ok(cmd)
+    }
+
+    /// Starts the worker command (`xdo worker --stdio`, here or through ssh) and says hello.
+    /// `on_event` runs on the reader thread for every message, then once with `Gone`.
+    pub fn spawn(
+        mut command: Command,
         worker: &str,
         run_id: &str,
         session_id: &str,
-        slots: usize,
         on_event: impl Fn(SessionEvent) + Send + 'static,
     ) -> io::Result<Session> {
-        let exe = std::env::current_exe()?;
-        let mut child = Command::new(exe)
-            .args(["worker", "--stdio", "--slots", &slots.to_string()])
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

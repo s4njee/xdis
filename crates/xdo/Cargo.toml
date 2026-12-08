@@ -19,6 +19,7 @@ xdo-ledger = { version = "0.1.0", path = "../xdo-ledger" }
 xdo-proto = { version = "0.1.0", path = "../xdo-proto" }
 xdo-transport = { version = "0.1.0", path = "../xdo-transport" }
 xdo-zip = { version = "0.1.0", path = "../xdo-zip" }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [lints]
 workspace = true

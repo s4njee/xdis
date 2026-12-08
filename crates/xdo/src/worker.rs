@@ -225,7 +225,9 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
             known.insert(task_id, task.clone());
             spawn_task(&tools, task_id, task, cancel, &out, &tx);
         }
-        if draining && running.is_empty() {
+        // A remote worker keeps its outputs until the coordinator has pulled them and said
+        // `release`, because exiting deletes this session's scratch.
+        if draining && running.is_empty() && (scratch.is_none() || known.is_empty()) {
             break "drained".to_string();
         }
         let timeout = next_heartbeat.saturating_duration_since(Instant::now());

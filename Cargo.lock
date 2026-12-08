@@ -849,6 +849,7 @@ dependencies = [
  "xdo-proto",
  "xdo-transport",
  "xdo-zip",
+ "xxhash-rust",
  "zip",
 ]
 
@@ -889,6 +890,9 @@ dependencies = [
 name = "xdo-transport"
 version = "0.1.0"
 dependencies = [
+ "nix",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

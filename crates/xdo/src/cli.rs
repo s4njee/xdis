@@ -1,5 +1,4 @@
-//! The `xdo` command line. Commands that exist so far: `run comics-avif` (on this machine only,
-//! until the worker and transports arrive) and `runs`.
+//! The `xdo` command line. Commands that exist so far: `run comics-avif` and `runs`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -104,6 +103,9 @@ struct ComicsAvifArgs {
     /// Pages encoded at once on this machine [default: the local worker's slots]
     #[arg(short = 'j', long, value_parser = clap::value_parser!(u16).range(1..=1024))]
     jobs: Option<u16>,
+    /// Use only this worker from the config; repeat for several [default: every worker]
+    #[arg(long = "worker", value_name = "NAME")]
+    workers: Vec<String>,
     /// Start even though czbtoavif seems to be running
     #[arg(long)]
     ignore_czbtoavif: bool,
@@ -156,23 +158,64 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
     }
 }
 
-/// The local worker's slots: its configured count, or the CPU count minus two (at least one).
-fn local_slots(config: &Config) -> usize {
+/// The configured workers, or the ones `--worker` names. The local worker's slots are `-j`, its
+/// configured count, or the CPU count minus two (at least one); an ssh worker's are its configured
+/// count or what it reports.
+fn worker_specs(
+    config: &Config,
+    only: &[String],
+    jobs: Option<u16>,
+) -> anyhow::Result<Vec<comics::WorkerSpec>> {
+    for name in only {
+        if !config.workers.iter().any(|w| &w.name == name) {
+            let known: Vec<&str> = config.workers.iter().map(|w| w.name.as_str()).collect();
+            bail!(
+                "no worker named {name:?} in the config (workers: {})",
+                known.join(", ")
+            );
+        }
+    }
     let auto = || {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .saturating_sub(2)
             .max(1)
     };
-    match config
+    let specs: Vec<comics::WorkerSpec> = config
         .workers
         .iter()
-        .find(|w| w.kind == WorkerKind::Local)
-        .map(|w| w.slots)
-    {
-        Some(Slots::Fixed(n)) => n as usize,
-        Some(Slots::Auto) | None => auto(),
+        .filter(|w| only.is_empty() || only.contains(&w.name))
+        .map(|w| {
+            let configured = match w.slots {
+                Slots::Fixed(n) => Some(n as usize),
+                Slots::Auto => None,
+            };
+            match &w.kind {
+                WorkerKind::Local => comics::WorkerSpec {
+                    name: w.name.clone(),
+                    slots: Some(jobs.map_or_else(|| configured.unwrap_or_else(auto), usize::from)),
+                    kind: comics::WorkerSpecKind::Local,
+                },
+                WorkerKind::Ssh {
+                    host,
+                    scratch,
+                    xs_rs_path,
+                } => comics::WorkerSpec {
+                    name: w.name.clone(),
+                    slots: configured,
+                    kind: comics::WorkerSpecKind::Ssh {
+                        host: host.clone(),
+                        scratch: scratch.as_str().into(),
+                        xs_rs: xs_rs_path.as_str().into(),
+                    },
+                },
+            }
+        })
+        .collect();
+    if specs.is_empty() {
+        bail!("the config has no workers");
     }
+    Ok(specs)
 }
 
 fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Result<u8> {
@@ -218,11 +261,17 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Resu
         smaller_only: args.smaller_only,
         chunk_pages: args.chunk_pages.into(),
         open_units: args.open_units.into(),
-        slots: args.jobs.map_or_else(|| local_slots(config), usize::from),
+        workers: worker_specs(config, &args.workers, args.jobs)?,
+        xs_rs: config.coordinator.xs_rs_path.resolve_local(),
+        state_dir: db.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf),
         ignore_czbtoavif: args.ignore_czbtoavif,
         page_timeout: std::time::Duration::from_secs(args.page_timeout.max(1)),
         drain_timeout: std::time::Duration::from_secs(args.drain_timeout),
     };
+    // Before the lock, so that a Ctrl-C from the moment the lock exists is a drain, not a kill.
+    let signals =
+        signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM])
+            .context("install signal handlers")?;
     let _lock = guard::lock(opts.root())?;
     if !args.ignore_czbtoavif {
         let pids = guard::czbtoavif_processes(opts.root());
@@ -254,7 +303,7 @@ fn comics_avif(config: &Config, db: &Path, args: ComicsAvifArgs) -> anyhow::Resu
     } else {
         eprintln!("Started run {}.", opened.run.id);
     }
-    let summary = comics::run(&mut ledger, &opened.run, &opts, std::io::stderr())?;
+    let summary = comics::run(&mut ledger, &opened.run, &opts, signals, std::io::stderr())?;
     eprintln!("{}", comics::summary_text(&summary));
     if summary.interrupted {
         eprintln!("Interrupted. Rerun the same command to resume.");
