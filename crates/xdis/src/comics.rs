@@ -63,6 +63,14 @@ const TRANSIENT_ATTEMPTS: u32 = 5;
 const DETERMINISTIC_ATTEMPTS: u32 = 2;
 /// Tasks a unit is assumed to bring while it is being planned (a 50-page book in 12-page chunks).
 const PLANNING_ESTIMATE: usize = 4;
+/// Tasks an ssh worker keeps pushed or queued, as a multiple of its slots: a queue on its own
+/// disk, so its encoders never wait for the next archive to be planned or pushed (asked
+/// 2026-12-08: "buffer a queue of things to encode in a cache on apollo so it never idles").
+const REMOTE_DEPTH: usize = 3;
+/// Tasks kept ready (planned, not yet handed out) beyond every worker's full queue, as a multiple
+/// of all slots: planning reads whole archives from the library's disks, which can take tens of
+/// seconds.
+const READY_AHEAD: usize = 2;
 /// Most tasks in one push or pull (E4.3).
 const BATCH_MAX: usize = 32;
 /// Pushes, and separately pulls, in flight at once per ssh worker (E4.3).
@@ -812,8 +820,11 @@ struct InFlight {
     idx: u32,
     lease: Lease,
     stage: Stage,
-    /// Set while `Sent`.
+    /// Set while `Sent`, and again from when the worker starts it: a task may wait in an ssh
+    /// worker's queue first.
     deadline: Option<Instant>,
+    /// How long it may run.
+    timeout: Duration,
     cancelled: Option<CancelWhy>,
     /// The output files to pull, from the worker's manifest.
     files: Vec<String>,
@@ -889,20 +900,24 @@ impl Worker {
         self.approved && !self.excluded && self.session.as_ref().is_some_and(|s| s.slots.is_some())
     }
 
-    /// More tasks this worker should be given now: up to its slots locally, and a prefetch of
-    /// 1.5 × slots pushed or queued for an ssh worker (E4.3).
-    fn wants(&self) -> usize {
+    /// The tasks this worker keeps: its slots locally, and [`REMOTE_DEPTH`] × slots pushed or
+    /// queued for an ssh worker (E4.3).
+    fn depth(&self) -> usize {
+        if self.remote.is_some() {
+            self.slots * REMOTE_DEPTH
+        } else {
+            self.slots
+        }
+    }
+
+    /// More tasks this worker should be given now to hold `depth`.
+    fn wants_to(&self, depth: usize) -> usize {
         let active = self
             .in_flight
             .values()
             .filter(|f| f.stage != Stage::Pulling)
             .count();
-        let target = if self.remote.is_some() {
-            (self.slots * 3).div_ceil(2)
-        } else {
-            self.slots
-        };
-        target.saturating_sub(active)
+        depth.saturating_sub(active)
     }
 
     /// Forgets transfers and stops the ones running: their results will be ignored.
@@ -1754,15 +1769,17 @@ impl<W: Write> Driver<'_, W> {
         Ok(())
     }
 
-    /// Opens units while the encoders could use more work (about two tasks per slot) and fewer
-    /// than `open_units` are open, settling cached and empty ones on the way. A unit still being
-    /// planned counts as [`PLANNING_ESTIMATE`] tasks.
+    /// Opens units while there is less work than every worker's full queue plus [`READY_AHEAD`] ×
+    /// all slots, and fewer than `open_units` are open, settling cached and empty ones on the way. A
+    /// unit still being planned counts as [`PLANNING_ESTIMATE`] tasks.
     fn fill_window(&mut self) -> anyhow::Result<()> {
         loop {
             let planning = self.open.values().filter(|u| u.phase == Phase::Planning).count();
             let queued =
                 self.ready.len() + self.delayed.len() + self.in_flight_total() + planning * PLANNING_ESTIMATE;
-            if self.open.len() >= self.opts.open_units || queued >= 2 * self.slots_total() {
+            let enough: usize =
+                self.workers.iter().map(Worker::depth).sum::<usize>() + READY_AHEAD * self.slots_total();
+            if self.open.len() >= self.opts.open_units || queued >= enough {
                 return Ok(());
             }
             let Some((record, dst)) = self.pending.pop_front() else {
@@ -1857,52 +1874,71 @@ impl<W: Write> Driver<'_, W> {
         let (due, waiting): (Vec<_>, Vec<_>) = self.delayed.drain(..).partition(|(at, _)| *at <= now);
         self.delayed = waiting;
         self.ready.extend(due.into_iter().map(|(_, r)| r));
+        // When tasks are scarce, ssh workers come first up to their slots (a push takes a while,
+        // the local worker starts a task at once), then the local worker, then the ssh workers'
+        // queues on their own disks.
+        let remote: Vec<usize> = (0..self.workers.len())
+            .filter(|&wi| self.workers[wi].remote.is_some())
+            .collect();
+        for &wi in &remote {
+            let slots = self.workers[wi].slots;
+            self.push_to(wi, slots)?;
+        }
         for wi in 0..self.workers.len() {
-            if self.workers[wi].remote.is_none() {
-                while self.workers[wi].ready() && self.workers[wi].wants() > 0 {
-                    let Some((next, task_id)) = self.take_ready(wi)? else {
-                        break;
-                    };
-                    self.lease_task(wi, next, task_id, TaskState::Queued)?;
-                    if !self.send_run_task(wi, task_id)? {
-                        break;
-                    }
-                }
+            if self.workers[wi].remote.is_some() {
                 continue;
             }
-            // An ssh worker: push batches while it wants more, a push is free (E4.3), and its
-            // scratch has room (E9.2).
-            while self.workers[wi].ready() && self.workers[wi].pushes < TRANSFERS_MAX {
-                let n = self.workers[wi].wants().min(BATCH_MAX);
-                let mut batch = Vec::new();
-                let mut batch_bytes = 0;
-                let mut held = false;
-                while batch.len() < n {
-                    let Some((next, task_id)) = self.take_ready(wi)? else {
-                        break;
-                    };
-                    let dirs = self.layout.task_dirs(task_id, next.unit, next.idx);
-                    let bytes = dir_bytes(&self.layout.units_root().join(&dirs.input));
-                    if !self.room_for(wi, batch_bytes + bytes, bytes) {
-                        self.ready.insert(next);
-                        held = true;
-                        break;
-                    }
-                    self.lease_task(wi, next, task_id, TaskState::Pushing)?;
-                    batch.push(dirs);
-                    batch_bytes += bytes;
-                }
-                if batch.is_empty() {
+            let depth = self.workers[wi].depth();
+            while self.workers[wi].ready() && self.workers[wi].wants_to(depth) > 0 {
+                let Some((next, task_id)) = self.take_ready(wi)? else {
+                    break;
+                };
+                self.lease_task(wi, next, task_id, TaskState::Queued)?;
+                if !self.send_run_task(wi, task_id)? {
                     break;
                 }
-                let w = &mut self.workers[wi];
-                w.pushing_bytes += batch_bytes;
-                w.unreported += batch_bytes;
-                w.waiting_for_space = false;
-                self.start_transfer(wi, batch.into_iter().map(|d| (d, Vec::new())).collect(), true);
-                if held {
+            }
+        }
+        for &wi in &remote {
+            let depth = self.workers[wi].depth();
+            self.push_to(wi, depth)?;
+        }
+        Ok(())
+    }
+
+    /// Pushes batches to ssh worker `wi` while it holds fewer than `depth` tasks, a push is free
+    /// (E4.3), and its scratch has room (E9.2).
+    fn push_to(&mut self, wi: usize, depth: usize) -> anyhow::Result<()> {
+        while self.workers[wi].ready() && self.workers[wi].pushes < TRANSFERS_MAX {
+            let n = self.workers[wi].wants_to(depth).min(BATCH_MAX);
+            let mut batch = Vec::new();
+            let mut batch_bytes = 0;
+            let mut held = false;
+            while batch.len() < n {
+                let Some((next, task_id)) = self.take_ready(wi)? else {
+                    break;
+                };
+                let dirs = self.layout.task_dirs(task_id, next.unit, next.idx);
+                let bytes = dir_bytes(&self.layout.units_root().join(&dirs.input));
+                if !self.room_for(wi, batch_bytes + bytes, bytes) {
+                    self.ready.insert(next);
+                    held = true;
                     break;
                 }
+                self.lease_task(wi, next, task_id, TaskState::Pushing)?;
+                batch.push(dirs);
+                batch_bytes += bytes;
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let w = &mut self.workers[wi];
+            w.pushing_bytes += batch_bytes;
+            w.unreported += batch_bytes;
+            w.waiting_for_space = false;
+            self.start_transfer(wi, batch.into_iter().map(|d| (d, Vec::new())).collect(), true);
+            if held {
+                break;
             }
         }
         Ok(())
@@ -2011,6 +2047,7 @@ impl<W: Write> Driver<'_, W> {
                     Stage::Sent
                 },
                 deadline: None,
+                timeout: Duration::ZERO,
                 cancelled: None,
                 files: Vec::new(),
                 fingerprint: worker.fingerprint.as_ref().map(|f| f.id.clone()),
@@ -2034,7 +2071,8 @@ impl<W: Write> Driver<'_, W> {
             wdirs.input = cwd;
         }
         f.stage = Stage::Sent;
-        f.deadline = Some(Instant::now() + chunk.timeout(&self.opts.job, self.opts.page_timeout));
+        f.timeout = chunk.timeout(&self.opts.job, self.opts.page_timeout);
+        f.deadline = Some(Instant::now() + f.timeout);
         let epoch = f.lease.epoch;
         let session = worker.session.as_mut().expect("a ready worker has a session");
         let sent = session.send(&ToWorker::RunTask {
@@ -2388,7 +2426,10 @@ impl<W: Write> Driver<'_, W> {
                 return self.on_fingerprint(wi, &fingerprint, false);
             }
             FromWorker::TaskStarted { task_id, epoch } => {
-                if let Some(f) = w.in_flight.get(&task_id).filter(|f| f.lease.epoch == epoch) {
+                if let Some(f) = w.in_flight.get_mut(&task_id).filter(|f| f.lease.epoch == epoch) {
+                    if f.stage == Stage::Sent && f.cancelled.is_none() {
+                        f.deadline = Some(Instant::now() + f.timeout);
+                    }
                     self.ledger.advance(f.lease, TaskState::Running)?;
                 }
             }
