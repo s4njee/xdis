@@ -472,9 +472,7 @@ fn run(xa: XdArgs) -> anyhow::Result<u8> {
         drain_timeout: std::time::Duration::from_secs(120),
         verbose: false,
     };
-    let signals =
-        signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM])
-            .context("install signal handlers")?;
+    let signals = comics::interrupt_signals()?;
     let _lock = guard::lock(&cwd)?;
     let lossy = |v: &[OsString]| {
         v.iter()

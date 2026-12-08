@@ -2365,3 +2365,57 @@ fn a_stalled_coordinator_does_not_lose_its_workers() {
     assert_all_converted(&env, 4, 6);
     assert_eq!(encodes(&log), 4 * 7, "no page was encoded twice");
 }
+
+/// SIGINT is blocked in every thread of the coordinator but the one that waits for it, so a
+/// Ctrl-C is never parked on a thread stuck in the filesystem (where a second one would merge
+/// with it), and two Ctrl-Cs abort.
+#[test]
+fn only_the_signal_thread_takes_ctrl_c() {
+    let env = Env::new();
+    for i in 0..4 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 6);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let child = env.start(&args, &[SLOW[0], ("XDO_FAKE_LOG", log_s)]);
+    while encodes(&log) < 2 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let blocks_sigint = |status: &str| {
+        let mask = status
+            .lines()
+            .find_map(|l| l.strip_prefix("SigBlk:"))
+            .map(|m| u64::from_str_radix(m.trim(), 16).unwrap())
+            .unwrap();
+        mask & (1 << (2 - 1)) != 0
+    };
+    let tasks = Path::new("/proc").join(child.id().to_string()).join("task");
+    let mut open = Vec::new();
+    for t in std::fs::read_dir(&tasks).unwrap().flatten() {
+        let Ok(status) = std::fs::read_to_string(t.path().join("status")) else {
+            continue;
+        };
+        if !blocks_sigint(&status) {
+            open.push(t.file_name().to_string_lossy().into_owned());
+        }
+    }
+    assert_eq!(open.len(), 1, "threads taking SIGINT: {open:?}");
+    assert_ne!(
+        open[0],
+        child.id().to_string(),
+        "the main thread must block SIGINT"
+    );
+    signal(&child, 2, 200);
+    let (code, err, took) = finish(child);
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("Aborting."), "{err}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}

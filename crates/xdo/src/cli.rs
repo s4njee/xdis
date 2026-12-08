@@ -362,9 +362,7 @@ fn comics_avif(
         verbose,
     };
     // Before the lock, so that a Ctrl-C from the moment the lock exists is a drain, not a kill.
-    let signals =
-        signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM])
-            .context("install signal handlers")?;
+    let signals = comics::interrupt_signals()?;
     let _lock = guard::lock(opts.root())?;
     if !args.ignore_czbtoavif {
         let pids = guard::czbtoavif_processes(opts.root());

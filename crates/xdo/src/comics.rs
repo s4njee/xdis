@@ -24,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
+use nix::sys::signal::{pthread_sigmask, SigSet, SigmaskHow, Signal};
 use signal_hook::iterator::Signals;
 use xdo_jobs::comics::Manifest;
 use xdo_jobs::{CancelToken, FailureClass, TaskError};
@@ -889,6 +890,8 @@ pub fn run(
     {
         let tx = driver.events_tx.clone();
         thread::spawn(move || {
+            // The only thread that takes the signals (see `interrupt_signals`).
+            let _ = signal_mask(SigmaskHow::SIG_UNBLOCK);
             let mut count = 0;
             for _ in signals.forever() {
                 count += 1;
@@ -2611,6 +2614,26 @@ fn done_with(manifest_json: String, fingerprint_id: Option<String>) -> AttemptEn
         manifest_json: Some(manifest_json),
         fingerprint_id,
     }
+}
+
+/// Handlers for SIGINT and SIGTERM (E7), and those signals blocked in this thread and every
+/// thread it starts later. Only the thread that listens on the returned iterator unblocks them.
+/// Otherwise the kernel delivers a Ctrl-C to the main thread even while that thread is in
+/// uninterruptible sleep in the filesystem, and a second Ctrl-C arriving meanwhile is merged
+/// with the first: a double Ctrl-C became a drain. Child processes start with an empty mask
+/// (Rust's `Command` clears it), so workers and encoders still see the terminal's Ctrl-C.
+pub fn interrupt_signals() -> anyhow::Result<Signals> {
+    let signals = Signals::new([signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM])
+        .context("install signal handlers")?;
+    signal_mask(SigmaskHow::SIG_BLOCK).context("block SIGINT and SIGTERM")?;
+    Ok(signals)
+}
+
+fn signal_mask(how: SigmaskHow) -> nix::Result<()> {
+    let mut set = SigSet::empty();
+    set.add(Signal::SIGINT);
+    set.add(Signal::SIGTERM);
+    pthread_sigmask(how, Some(&set), None)
 }
 
 /// Test hook for E6.3: `XDO_TEST_CRASH_AFTER_COMMIT_STEP=N` aborts the process right after step N
