@@ -449,6 +449,32 @@ struct PackJob {
     part: PathBuf,
     output_dirs: Option<(PathBuf, PathBuf)>,
     smaller_only: bool,
+    /// In place: the part takes the source's permissions before it is made durable.
+    permissions_from: Option<PathBuf>,
+}
+
+/// E6.1 step 1, on the pack thread: the part gets the source's permissions (in place) and is
+/// synced to disk. A failure removes the part.
+fn make_durable(part: &Path, permissions_from: Option<&Path>) -> Result<(), String> {
+    let durable = || -> Result<(), String> {
+        let file = File::options()
+            .write(true)
+            .open(part)
+            .map_err(|e| format!("open part: {e}"))?;
+        if let Some(src) = permissions_from {
+            let meta = src
+                .symlink_metadata()
+                .map_err(|e| format!("read input metadata: {e}"))?;
+            file.set_permissions(meta.permissions())
+                .map_err(|e| format!("preserve source permissions: {e}"))?;
+        }
+        file.sync_all().map_err(|e| format!("sync the new archive: {e}"))
+    };
+    durable().inspect_err(|_| {
+        let _ = remove_file(part);
+    })?;
+    crash_point(1);
+    Ok(())
 }
 
 enum Packed {
@@ -470,6 +496,7 @@ fn pack_unit(job: &PackJob) -> Result<Packed, String> {
             create_output_dirs(dir, root)?;
         }
         let (size, xxh3) = task::pack_exec(&job.done_dirs[0], &job.part)?;
+        make_durable(&job.part, job.permissions_from.as_deref())?;
         return Ok(Packed::Part { size, xxh3 });
     }
     let chunks: Vec<ChunkSpec> = job
@@ -516,6 +543,7 @@ fn pack_unit(job: &PackJob) -> Result<Packed, String> {
         return Ok(Packed::NotSmaller);
     }
     let (_, xxh3) = xdo_zip::hash_file(&job.part).map_err(|e| format!("hash {}: {e}", job.part.display()))?;
+    make_durable(&job.part, job.permissions_from.as_deref())?;
     Ok(Packed::Part { size, xxh3 })
 }
 
@@ -534,6 +562,13 @@ enum Event {
         unit: i64,
         result: Result<Packed, String>,
     },
+    /// E6.1 steps 3 to 5 ran on a thread: the unit is published, or why not.
+    Published {
+        unit: i64,
+        result: Result<UnitEnd, String>,
+    },
+    /// A settled unit's staging was removed, on a thread.
+    Cleaned(Result<(), String>),
     /// From worker `worker`'s session number `seq`. Events from an earlier session are ignored.
     Session {
         worker: usize,
@@ -601,6 +636,8 @@ enum Phase {
     Planning,
     Encoding,
     Packing,
+    /// Its commit (rename and folder sync) runs on a thread.
+    Publishing,
 }
 
 struct OpenUnit {
@@ -793,6 +830,8 @@ struct Driver<'a, W: Write> {
     /// xd prints only what commands print (E13.5): set when a failure was already shown that way.
     failure_shown: bool,
     settled: usize,
+    /// Staging removals running on threads; the run ends once they are done.
+    cleaning: usize,
     /// Test hook: `XDO_TEST_STALL=N:SECS` blocks the loop once, for SECS, after N units settle,
     /// as a slow ledger disk does.
     stall: Option<(usize, Duration)>,
@@ -877,6 +916,7 @@ pub fn run(
             ..Summary::default()
         },
         settled: 0,
+        cleaning: 0,
         stall: std::env::var("XDO_TEST_STALL").ok().and_then(|v| {
             let (n, secs) = v.split_once(':')?;
             Some((n.parse().ok()?, Duration::from_secs_f64(secs.parse().ok()?)))
@@ -1098,16 +1138,17 @@ impl<W: Write> Driver<'_, W> {
                 Mode::Running => {
                     self.fill_window()?;
                     self.dispatch()?;
-                    if self.open.is_empty() && self.pending.is_empty() {
+                    if self.open.is_empty() && self.pending.is_empty() && self.cleaning == 0 {
                         return Ok(false);
                     }
                 }
                 Mode::Draining { until } => {
-                    if self.open.is_empty() && self.pending.is_empty() {
+                    if self.open.is_empty() && self.pending.is_empty() && self.cleaning == 0 {
                         return Ok(false);
                     }
-                    let busy =
-                        self.in_flight_total() > 0 || self.open.values().any(|u| u.phase != Phase::Encoding);
+                    let busy = self.in_flight_total() > 0
+                        || self.cleaning > 0
+                        || self.open.values().any(|u| u.phase != Phase::Encoding);
                     if !busy {
                         return Ok(true);
                     }
@@ -1201,6 +1242,7 @@ impl<W: Write> Driver<'_, W> {
                     Phase::Planning => "planning",
                     Phase::Encoding => "encoding",
                     Phase::Packing => "packing",
+                    Phase::Publishing => "publishing",
                 },
                 done: u.chunks.len().saturating_sub(u.remaining),
                 total: u.chunks.len(),
@@ -1961,6 +2003,14 @@ impl<W: Write> Driver<'_, W> {
         match event {
             Event::Planned { unit, result } => self.on_planned(unit, result),
             Event::Packed { unit, result } => self.on_packed(unit, result),
+            Event::Published { unit, result } => self.on_published(unit, result),
+            Event::Cleaned(result) => {
+                self.cleaning -= 1;
+                if let Err(e) = result {
+                    let _ = writeln!(self.out, "could not remove a unit's staging: {e}");
+                }
+                Ok(())
+            }
             Event::Session { worker, seq, event } => {
                 let w = &mut self.workers[worker];
                 if w.seq != seq {
@@ -2344,7 +2394,7 @@ impl<W: Write> Driver<'_, W> {
             };
             return self.settle(id, &path, UnitEnd::Failed(message));
         }
-        if unit.remaining > 0 || unit.phase == Phase::Packing {
+        if unit.remaining > 0 || matches!(unit.phase, Phase::Packing | Phase::Publishing) {
             return Ok(());
         }
         if self.mixed_hold(id)? {
@@ -2387,6 +2437,7 @@ impl<W: Write> Driver<'_, W> {
                 })
             }),
             smaller_only: self.opts.smaller_only,
+            permissions_from: unit.dst.is_none().then(|| unit.record.path.clone()),
         };
         spawn_unit_work(
             &self.events_tx,
@@ -2397,6 +2448,10 @@ impl<W: Write> Driver<'_, W> {
     }
 
     fn on_packed(&mut self, id: i64, result: Result<Packed, String>) -> anyhow::Result<()> {
+        let result = match result {
+            Ok(Packed::Part { size, xxh3 }) => return self.start_publish(id, size, xxh3),
+            other => other,
+        };
         let unit = self.open.remove(&id).expect("a packing unit is open");
         let path = unit.record.path.clone();
         let end = match result {
@@ -2436,57 +2491,78 @@ impl<W: Write> Driver<'_, W> {
                     },
                 }
             }
-            Ok(Packed::Part { size, xxh3 }) => {
-                let part = self.layout.part(id, unit.publish_to());
-                match self.publish(&unit, &part, size, xxh3) {
-                    Ok(end) => end,
-                    Err(e) => {
-                        let _ = remove_file(&part);
-                        self.log_error(&path, &e);
-                        UnitEnd::Failed(e)
-                    }
-                }
-            }
+            Ok(Packed::Part { .. }) => unreachable!("a part is published by start_publish"),
         };
-        let committed = matches!(end, UnitEnd::Committed { .. });
         self.settle(id, &path, end)?;
-        if committed {
-            crash_point(6);
-        }
-        remove_dir(&self.layout.unit_dir(id))?;
+        self.clean_unit(id);
         Ok(())
     }
 
-    /// E6.1 steps 1 and 2: makes the part durable (with the source's permissions, in place) and
-    /// records the commit intent, then commits.
-    fn publish(&mut self, unit: &OpenUnit, part: &Path, size: u64, xxh3: String) -> Result<UnitEnd, String> {
-        let file = File::options()
-            .write(true)
-            .open(part)
-            .map_err(|e| format!("open part: {e}"))?;
-        if unit.dst.is_none() {
-            let src_meta = unit
-                .record
-                .path
-                .symlink_metadata()
-                .map_err(|e| format!("read input metadata: {e}"))?;
-            file.set_permissions(src_meta.permissions())
-                .map_err(|e| format!("preserve source permissions: {e}"))?;
-        }
-        file.sync_all()
-            .map_err(|e| format!("sync the new archive: {e}"))?;
-        crash_point(1);
+    /// E6.1 step 2 here (the ledger lives on this thread), then steps 3 to 5 on a thread: on a
+    /// busy disk, a rename and a folder sync can take minutes, and the loop must keep serving
+    /// workers and Ctrl-C meanwhile. The part was made durable (step 1) by the pack thread.
+    fn start_publish(&mut self, id: i64, size: u64, xxh3: String) -> anyhow::Result<()> {
+        let unit = self.open.get_mut(&id).expect("a packing unit is open");
         let intent = CommitIntent {
             unit_id: unit.record.id,
-            part: part.to_path_buf(),
+            part: self.layout.part(id, unit.publish_to()),
             part_size: size,
             part_xxh3: xxh3,
             src_stamp: unit.record.stamp,
             dst: unit.publish_to().to_path_buf(),
         };
-        self.ledger.record_intent(&intent).map_err(|e| e.to_string())?;
+        let (src, in_place) = (unit.record.path.clone(), unit.dst.is_none());
+        if let Err(e) = self.ledger.record_intent(&intent) {
+            let _ = remove_file(&intent.part);
+            let e = e.to_string();
+            self.log_error(&src, &e);
+            return self.finish_unit(id, UnitEnd::Failed(e));
+        }
         crash_point(2);
-        commit(&intent, &unit.record.path, unit.dst.is_none())
+        self.open.get_mut(&id).expect("open").phase = Phase::Publishing;
+        spawn_unit_work(
+            &self.events_tx,
+            move || commit(&intent, &src, in_place),
+            move |result| Event::Published { unit: id, result },
+        );
+        Ok(())
+    }
+
+    fn on_published(&mut self, id: i64, result: Result<UnitEnd, String>) -> anyhow::Result<()> {
+        let end = match result {
+            Ok(end) => end,
+            Err(e) => {
+                let unit = &self.open[&id];
+                let (part, path) = (self.layout.part(id, unit.publish_to()), unit.record.path.clone());
+                let _ = remove_file(&part);
+                self.log_error(&path, &e);
+                UnitEnd::Failed(e)
+            }
+        };
+        self.finish_unit(id, end)
+    }
+
+    /// Settles a published (or failed) unit and removes its staging.
+    fn finish_unit(&mut self, id: i64, end: UnitEnd) -> anyhow::Result<()> {
+        let unit = self.open.remove(&id).expect("a publishing unit is open");
+        let committed = matches!(end, UnitEnd::Committed { .. });
+        self.settle(id, &unit.record.path, end)?;
+        if committed {
+            crash_point(6);
+        }
+        self.clean_unit(id);
+        Ok(())
+    }
+
+    /// Removes a settled unit's staging on a thread: Detective Conan's is 24,000 pages.
+    fn clean_unit(&mut self, id: i64) {
+        self.cleaning += 1;
+        let dir = self.layout.unit_dir(id);
+        spawn_unit_work(
+            &self.events_tx,
+            move || remove_dir(&dir).map_err(|e| format!("{}: {e}", dir.display())),
+            Event::Cleaned,
+        );
     }
 
     /// E6.3: finishes or undoes a commit that was cut short. Returns the unit's end, or `None`
@@ -2653,6 +2729,13 @@ fn commit(intent: &CommitIntent, src: &Path, in_place: bool) -> Result<UnitEnd, 
         return Err("source archive changed while it was being processed. Original retained.".into());
     }
     crash_point(3);
+    // Test hook: a commit as slow as one on a saturated pool.
+    if let Some(secs) = std::env::var("XDO_TEST_SLOW_COMMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        thread::sleep(Duration::from_secs_f64(secs));
+    }
     let committed = UnitEnd::Committed {
         bytes_before: intent.src_stamp.size,
         bytes_after: intent.part_size,

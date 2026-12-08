@@ -947,10 +947,18 @@ Step 9 notes (2026-12-08, rehearsal of E12.3):
   - The 50-archive run and its interruptions (`docs/acceptance.md`).
   - Throughput against czbtoavif.
   - The cable pull, done by hand.
-- Follow-up (robustness, not needed for a quiet pool): the coordinator's loop still does filesystem work
-  on the input pool itself: publish's rename and directory fsync, removing task directories, and checking
-  done directories. On a saturated pool, that freezes the display and the dispatch of new work, while the
-  encoders keep going. Moving it to the pack threads would keep the loop responsive.
+- Done as a follow-up: the coordinator's loop no longer does slow filesystem work on the input pool.
+  On a saturated pool, that work froze the display and the dispatch of new work, while the encoders
+  kept going.
+  - The pack thread makes the part durable (permissions and fsync).
+  - The loop only records the E6 intent. The commit (source recheck, rename or link, directory fsync)
+    runs on its own thread and reports back with `Published`.
+  - Staging directories are removed on a thread (`Cleaned`). The run does not end while removals are
+    still running.
+  - What is left on the loop is one `stat` of the destination per archive at planning, and sizing
+    staged inputs, which live in the state directory.
+  - Test: `slow_commits_do_not_hold_up_the_run`, where four commits of 3 s each overlap
+    (`XDO_TEST_SLOW_COMMIT`). The E6 crash test still passes.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.

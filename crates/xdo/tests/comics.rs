@@ -2419,3 +2419,34 @@ fn only_the_signal_thread_takes_ctrl_c() {
     assert!(err.contains("Aborting."), "{err}");
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }
+
+/// Commits run off the coordinator's loop: four commits that each take 3 s (a saturated pool)
+/// overlap, and the run does not wait 12 s for them one by one.
+#[test]
+fn slow_commits_do_not_hold_up_the_run() {
+    let env = Env::new();
+    for i in 0..4 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 6);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let started = std::time::Instant::now();
+    let out = env.xdo(
+        &args,
+        &[SLOW[0], ("XDO_FAKE_LOG", log_s), ("XDO_TEST_SLOW_COMMIT", "3")],
+    );
+    let took = started.elapsed();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("4 archives: 4 converted"), "{err}");
+    assert_all_converted(&env, 4, 6);
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
