@@ -924,11 +924,33 @@ Step 9 notes (2026-12-08, rehearsal of E12.3):
   a 256×256 synthetic texture was added to the calibration set. It does show the difference: doctor now
   reports apollo as not byte-identical. ghostscript was installed on apollo so the sRGB profile matches
   (it fixed the gray-ICC calibration).
-- Still to do for E12.3 proper:
-  - 50 archives on the RAID.
-  - Throughput against czbtoavif, once czbtoavif is not running.
+- Byte identity is settled. The operator chose to match: apollo now runs this machine's CachyOS libavif
+  build, and all four calibration images agree (`docs/hosts.md`).
+- The 50-archive run (`/mnt/raid6/xdo-accept`, block-cloned copies; Detective Conan, 23.8 GB and 24,391
+  pages, plus 49 random archives from M to Z, 4.4 GB) was tried three times. It could not finish while
+  `tank` was saturated:
+  - a scrub since 2026-12-07 08:53 (52%, ~27 h left);
+  - czbtoavif;
+  - another session's benchmark, whose `sync` blocked for 36 minutes;
+  - a `du` stuck for 23 h.
+  ZFS writes ran at about 12 MB/s (one ~75 MB transaction group every 6–7 s). The coordinator's main
+  thread sat in one ZFS call for over 30 minutes, with every thread holding an `.xdo-part` open and none
+  moving a byte. Not even a third Ctrl-C's exit could complete.
+- Fixed from those attempts:
+  - Workers were declared lost when the loop stalled. Liveness now comes from the reader thread
+    (`Session::quiet`), with a test.
+  - Two Ctrl-Cs merged into one while the main thread was in uninterruptible sleep. SIGINT and SIGTERM
+    are now taken only by the signal thread, with a test.
+  - A library change (such as libavif) was invisible to the mid-run fingerprint check (E8.5). `ldd` now
+    covers the libraries, with a test.
+- Still to do for E12.3 proper, with `tank` otherwise quiet (no scrub, no czbtoavif):
+  - The 50-archive run and its interruptions (`docs/acceptance.md`).
+  - Throughput against czbtoavif.
   - The cable pull, done by hand.
-  - A decision on byte identity across hosts (see hosts.md).
+- Follow-up (robustness, not needed for a quiet pool): the coordinator's loop still does filesystem work
+  on the input pool itself: publish's rename and directory fsync, removing task directories, and checking
+  done directories. On a saturated pool, that freezes the display and the dispatch of new work, while the
+  encoders keep going. Moving it to the pack threads would keep the loop responsive.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.

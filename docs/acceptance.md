@@ -6,6 +6,10 @@ step works on copies.
 
 ## 0. Before you start
 
+`tank` must be otherwise quiet: no scrub (`zpool status tank`), no czbtoavif, and no other heavy jobs.
+On 2026-12-08 a scrub plus czbtoavif held ZFS writes to about 12 MB/s, and the run could not finish.
+Keep the ledger off `tank` (the default, `~/.local/state/xdo`, is on `/home`).
+
 ```bash
 xdo doctor
 ```
@@ -15,7 +19,8 @@ the Mac (`hosts.md`). For apollo there should be none.
 
 ## 1. The set
 
-Make three copies of the same 50 unconverted archives, including the largest one available: `a/` for xdo
+Make three copies of the same 50 unconverted archives, including the largest one available (on
+2026-12-08 that was Detective Conan, 23.8 GB). The set picked then is in `/mnt/raid6/xdo-accept/set.tsv`: `a/` for xdo
 with interruptions, `b/` for an uninterrupted xdo run, and `c/` for czbtoavif. An archive is unconverted
 when it still has JPEG or PNG members.
 
