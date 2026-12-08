@@ -723,7 +723,7 @@ Stories:
 
 ## 6. Implementation order
 
-**Status (2026-12-08):** steps 1–7 are implemented, except for the manual host setup (E0.2, E0.3), which
+**Status (2026-12-08):** steps 1–8 are implemented (step 8 without E9.2), except for the manual host setup (E0.2, E0.3), which
 waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01), and the parts of step 5 that need a
 second host (listed in the step 5 notes). `scripts/check.sh` passes.
 
@@ -858,6 +858,39 @@ Step 8 notes (E9):
 - A completed run's inputs are not remembered: rerunning `--in-place` with the same extension converts again,
   as `fd -x` would. With `--output`, or another extension, files whose output exists are skipped.
 
+Step 8 notes (E13, `xd`):
+- `crates/xdo/src/xd.rs` (the `xd` binary is `crates/xdo/src/bin/xd.rs`). It parses its own arguments (E13.1),
+  runs fd with `--print0`, and drives the same run as `xdo run command`, with `Job::Xd`. Workers run the
+  `exec` job. The fd binary is `coordinator.fd_path`, or `fd` on `PATH`.
+- Placeholders follow fd 10.5.2 (`xd::expand`). The table test runs the real fd over 96 names (spaces, a
+  newline, leading dashes, dotfiles, `a.tar.gz`, `..y`, `x.`, braces) in six directories, with an implicit root,
+  a subtree and an absolute root. A non-UTF-8 name is included only where the filesystem accepts it. The test
+  directory's filesystem here refuses one, so that case has not run.
+- A remote task's input is linked to `tasks/0/<path as fd printed it>` (an absolute path loses its leading `/`)
+  rather than `<scratch>/xd/<task>/root/`. The worker runs in `tasks/0`. Anything that is not a regular file
+  (a symlink or a directory) runs only on the local worker. `--xd-dry-run` shows `local` or `any worker` for
+  each command.
+- Publishing a new file is a no-replace hard link (copying across filesystems). Identical content already there
+  counts as published. A changed input is replaced only when its stamp is unchanged. Any other case is a
+  conflict: the unit fails, the message names the staged copy, and the exit status is 1. Deletions are
+  reported, and applied only with `--xd-apply-deletes`.
+- The tests run `fd -x` and `xd -x` on copies of the same tree with the five E13.9 templates, in three setups:
+  local `-j 2`, `--xd-hosts far=2` (everything on the fake-ssh worker), and the default split. Each setup
+  compares the trees, the sorted stdout and stderr lines, and the exit status. Further tests cover a conflict, a
+  dry run, plain fd passthrough, and a Ctrl-C followed by `resuming: N of 8 done` and a rerun after completion.
+- Limitations:
+  - A path that is not UTF-8 fails on its own (`xd: <path>: the path is not UTF-8 …` on stderr, exit status 1):
+    task specs are JSON. The other files run.
+  - xd prints a failure line on stderr only when the command could not say why itself (staging, a lost
+    worker, a timeout), so failing commands print exactly what they print under fd.
+  - Publishing does not write E6 commit intents. A crash between pulling and publishing leaves the result in
+    `.xdo` staging, and the rerun runs that command again.
+  - Results under `./.xdo` (the run's staging, in the current directory) are never passed to commands.
+  - E13.8's argv[0] fingerprint is the E9 tool fingerprint (`--tool`): the resolved path and the first line of
+    `--version` or `-version`. A program missing on a worker blocks. A template whose argv[0] contains a
+    placeholder has no program fingerprint.
+  - The real apollo and Mac runs are step 9.
+
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
    - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
@@ -873,7 +906,7 @@ Step 8 notes (E9):
    xsyncv4, then **E11** (self-deploy) and **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
 6. *Done (`xdo doctor` came with step 7).* **E8**: mismatch detection and prompts.
 7. *Done.* **E10**: the display and the remaining commands, including `xdo doctor` from E8.4.
-8. **E9**: the command job (*done, except E9.2*), then **E13** (`xd`), which reuses its `exec` implementation.
+8. *Done, except E9.2.* **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
 9. **E12.3**: real acceptance, then the full Dekai run.
 
 Do not start the full-library run until E7.3, E6.3 and E12.3 pass.

@@ -165,7 +165,7 @@ impl DeploySource {
                 .filter(|d| d.join("Cargo.lock").is_file())
         });
         Ok(DeploySource {
-            exe: std::env::current_exe()?,
+            exe: crate::paths::xdo_executable()?,
             source_dir,
             cache,
         })

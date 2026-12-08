@@ -44,7 +44,7 @@ impl Session {
         xs_rs: Option<&std::path::Path>,
         extra: &[String],
     ) -> io::Result<Command> {
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = Command::new(crate::paths::xdo_executable()?);
         cmd.args(["worker", "--stdio", "--slots", &slots.to_string()]);
         cmd.args(extra);
         if let Some(xs) = xs_rs {

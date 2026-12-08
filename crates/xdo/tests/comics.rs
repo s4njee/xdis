@@ -1883,3 +1883,367 @@ fn a_command_job_runs_on_ssh_workers_too() {
     assert!(far > 0, "{err}");
     assert!(remote_leftovers(&env).is_empty(), "{:?}", remote_leftovers(&env));
 }
+
+// ---------------------------------------------------------------------------------------------
+// xd (plan.md E13)
+
+fn have_fd() -> bool {
+    Command::new("fd")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn xd_command(env: &Env, cwd: &Path, args: &[&str], vars: &[(&str, &str)]) -> Command {
+    let cmd = env.command(&[], vars);
+    let mut xd = Command::new(env!("CARGO_BIN_EXE_xd"));
+    xd.args(args).current_dir(cwd);
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => xd.env(k, v),
+            None => xd.env_remove(k),
+        };
+    }
+    xd
+}
+
+fn xd(env: &Env, cwd: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
+    xd_command(env, cwd, args, vars).output().unwrap()
+}
+
+fn fd_x(cwd: &Path, args: &[&str]) -> Output {
+    Command::new("fd").args(args).current_dir(cwd).output().unwrap()
+}
+
+/// Every file under `dir` (but `.xdo`) with its contents.
+fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            if e.file_name() == ".xdo" {
+                continue;
+            }
+            if e.file_type().unwrap().is_dir() {
+                dirs.push(e.path());
+            } else {
+                out.insert(
+                    e.path().strip_prefix(dir).unwrap().to_path_buf(),
+                    std::fs::read(e.path()).unwrap(),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Output lines, sorted: commands finish in any order.
+fn lines(b: &[u8]) -> Vec<String> {
+    let mut l: Vec<String> = String::from_utf8_lossy(b).lines().map(str::to_string).collect();
+    l.sort();
+    l
+}
+
+fn sample_tree(dir: &Path) {
+    std::fs::create_dir_all(dir.join("sub/deeper")).unwrap();
+    for (name, text) in [
+        ("a.txt", "alpha\n"),
+        ("sp ace.txt", "space\n"),
+        ("-dash.txt", "dash\n"),
+        ("sub/b.txt", "bravo\n"),
+        ("sub/fail.txt", "fail\n"),
+        ("sub/deeper/c.txt", "charlie\n"),
+        ("other.md", "not matched\n"),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+#[test]
+fn xd_expands_placeholders_exactly_like_fd() {
+    if !have_fd() {
+        eprintln!("skipped: no fd");
+        return;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::new();
+    let root = env.path().join("names");
+    let mut made = 0;
+    for dir in ["", "sub", "sub/deeper", "-d", "sp ace", ".hidden"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        for name in [
+            "a.txt",
+            "a.tar.gz",
+            "noext",
+            ".dot",
+            ".dot.txt",
+            "sp ace.md",
+            "-lead.txt",
+            "new\nline.txt",
+            "x.",
+            "..y",
+            "e.çé",
+            "trail.txt ",
+            "{}.txt",
+            "a{{b}}.c",
+            "many.dots.in.name",
+        ] {
+            std::fs::write(root.join(dir).join(name), "x").unwrap();
+            made += 1;
+        }
+        // Some filesystems refuse names that are not UTF-8.
+        let raw = std::ffi::OsStr::from_bytes(b"bad\xffbyte.txt");
+        if std::fs::write(root.join(dir).join(raw), "x").is_ok() {
+            made += 1;
+        }
+    }
+    assert!(made >= 90);
+    let template: Vec<std::ffi::OsString> = ["{}", "{/}", "{//}", "{.}", "{/.}", "x{.}y{{}}"]
+        .iter()
+        .map(Into::into)
+        .collect();
+    // (pattern, paths): everything; one subtree; everything again as absolute paths.
+    let abs = root.to_str().unwrap().to_string();
+    for (search, expect) in [
+        (vec![], made),
+        (vec![".", "sub"], made / 3),
+        (vec![".", abs.as_str()], made),
+    ] {
+        let mut args = vec!["-H", "-t", "f", "--color", "never"];
+        args.extend(&search);
+        let mut x = args.clone();
+        x.extend(["-j", "1", "-x", "printf", "%s\\0"]);
+        x.extend(["{}", "{/}", "{//}", "{.}", "{/.}", "x{.}y{{}}"]);
+        let fd_out = fd_x(&root, &x);
+        assert!(fd_out.status.success());
+        // Fields can be empty ({/.} of "..y"): only the final terminator is dropped.
+        let mut fields: Vec<&[u8]> = fd_out.stdout.split(|b| *b == 0).collect();
+        assert_eq!(fields.pop(), Some(&b""[..]));
+        assert_eq!(fields.len() % 6, 0);
+        let show = |f: &[u8]| String::from_utf8_lossy(f).into_owned();
+        let mut theirs: Vec<Vec<String>> = fields
+            .chunks(6)
+            .map(|c| c.iter().map(|f| show(f)).collect())
+            .collect();
+        let mut p = args.clone();
+        p.push("--print0");
+        let found = fd_x(&root, &p).stdout;
+        let mut ours: Vec<Vec<String>> = found
+            .split(|b| *b == 0)
+            .filter(|f| !f.is_empty())
+            .map(|path| {
+                xdo::xd::expand(&template, std::ffi::OsStr::from_bytes(path))
+                    .into_iter()
+                    .map(|a| show(a.as_bytes()))
+                    .collect()
+            })
+            .collect();
+        theirs.sort();
+        ours.sort();
+        assert_eq!(ours.len(), expect, "{search:?}");
+        assert_eq!(ours, theirs, "{search:?}");
+    }
+}
+
+/// The E13.9 templates, run by fd and by xd on copies of the same tree.
+const TEMPLATES: [&[&str]; 5] = [
+    &["cp", "{}", "{.}.bak"],
+    &[
+        "sh",
+        "-c",
+        "tr a-z A-Z < \"$1\" > \"$1.up\"; echo \"up $1\"; echo \"err $1\" >&2",
+        "sh",
+        "{}",
+    ],
+    &[
+        "sh",
+        "-c",
+        "case \"$1\" in *fail*) echo \"no $1\" >&2; exit 3;; esac; echo \"ok $1\"",
+        "sh",
+        "{}",
+    ],
+    &["sh", "-c", "echo more >> \"$1\"", "sh", "{}"],
+    &[
+        "sh",
+        "-c",
+        "echo made > \"$(dirname \"$1\")/made-$(basename \"$1\")\"",
+        "sh",
+        "{}",
+    ],
+];
+
+fn compare_with_fd(env: &Env, extra: &[&str], vars: &[(&str, &str)]) {
+    for template in TEMPLATES {
+        let (a, b) = (env.path().join("by-fd"), env.path().join("by-xd"));
+        for d in [&a, &b] {
+            let _ = std::fs::remove_dir_all(d);
+            sample_tree(d);
+        }
+        let mut args = vec!["-e", "txt", "-x"];
+        args.extend(template);
+        args.push(";");
+        let theirs = fd_x(&a, &args);
+        args.extend(extra);
+        let ours = xd(env, &b, &args, vars);
+        assert_eq!(
+            ours.status.code(),
+            theirs.status.code(),
+            "{template:?}: {}",
+            stderr(&ours)
+        );
+        assert_eq!(lines(&ours.stdout), lines(&theirs.stdout), "{template:?}");
+        assert_eq!(lines(&ours.stderr), lines(&theirs.stderr), "{template:?}");
+        assert_eq!(tree(&b), tree(&a), "{template:?}");
+    }
+}
+
+#[test]
+fn xd_on_this_machine_is_fd() {
+    if !have_fd() {
+        return;
+    }
+    let env = Env::new();
+    compare_with_fd(&env, &["-j", "2"], &[]);
+    // Without -x, xd is fd.
+    sample_tree(&env.lib());
+    let theirs = fd_x(&env.lib(), &["-e", "txt"]);
+    let ours = xd(&env, &env.lib(), &["-e", "txt"], &[]);
+    assert_eq!(lines(&ours.stdout), lines(&theirs.stdout));
+}
+
+#[test]
+fn xd_on_an_ssh_worker_brings_back_what_the_command_made() {
+    if !have_fd() {
+        return;
+    }
+    let Some(env) = remote_env() else { return };
+    let (k, v) = ssh_vars(&env);
+    compare_with_fd(&env, &["--xd-hosts", "far=2"], &[(k, &v)]);
+    compare_with_fd(&env, &[], &[(k, &v)]);
+    assert!(remote_leftovers(&env).is_empty(), "{:?}", remote_leftovers(&env));
+}
+
+#[test]
+fn xd_refuses_to_overwrite_what_a_remote_command_creates() {
+    if !have_fd() {
+        return;
+    }
+    let Some(env) = remote_env() else { return };
+    let (k, v) = ssh_vars(&env);
+    sample_tree(&env.lib());
+    std::fs::write(env.lib().join("a.bak"), "older\n").unwrap();
+    let out = xd(
+        &env,
+        &env.lib(),
+        &[
+            "-e",
+            "txt",
+            "-x",
+            "cp",
+            "{}",
+            "{.}.bak",
+            ";",
+            "--xd-hosts",
+            "far=2",
+        ],
+        &[(k, &v)],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("a.bak already exists; the remote result is in "),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.lib().join("a.bak")).unwrap(),
+        "older\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.lib().join("sub/b.bak")).unwrap(),
+        "bravo\n"
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn xd_dry_run_shows_the_commands_and_runs_none() {
+    if !have_fd() {
+        return;
+    }
+    let env = Env::new();
+    sample_tree(&env.lib());
+    std::os::unix::fs::symlink("a.txt", env.lib().join("link.txt")).unwrap();
+    let before = tree(&env.lib());
+    let out = xd(
+        &env,
+        &env.lib(),
+        &["-e", "txt", "-x", "cp", "{}", "{.}.bak", ";", "--xd-dry-run"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let shown = lines(&out.stdout);
+    assert_eq!(shown.len(), 7, "{shown:?}");
+    assert!(
+        shown.contains(&"any worker\tcp ./a.txt a.bak".to_string()),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&"local\tcp ./link.txt link.bak".to_string()),
+        "{shown:?}"
+    );
+    assert_eq!(tree(&env.lib()), before);
+    assert!(!env.lib().join(".xdo").exists());
+}
+
+#[test]
+fn xd_resumes_after_ctrl_c_and_reruns_after_completion() {
+    if !have_fd() {
+        return;
+    }
+    let env = Env::new();
+    for i in 0..8 {
+        std::fs::write(env.lib().join(format!("f{i}.txt")), "x").unwrap();
+    }
+    let log = env.path().join("ran.log");
+    let log_s = log.to_str().unwrap();
+    let args = [
+        "-e",
+        "txt",
+        "-x",
+        "sh",
+        "-c",
+        "echo \"$1\" >> \"$RAN\"; sleep 1",
+        "sh",
+        "{}",
+        ";",
+        "-j",
+        "2",
+    ];
+    let mut cmd = xd_command(&env, &env.lib(), &args, &[("RAN", log_s)]);
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while encodes(&log) < 2 {
+        assert!(started.elapsed().as_secs() < 30, "nothing ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    signal(&child, 1, 0);
+    let (code, err, _) = finish(child);
+    assert_eq!(code, Some(130), "{err}");
+    let first = encodes(&log);
+    assert!((2..8).contains(&first), "{first}");
+
+    let out = xd(&env, &env.lib(), &args, &[("RAN", log_s)]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains(&format!("resuming: {first} of 8 done")), "{err}");
+    assert_eq!(encodes(&log), 8, "each file ran once");
+
+    // The run completed: running it again runs everything again, as fd would.
+    let out = xd(&env, &env.lib(), &args, &[("RAN", log_s)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(encodes(&log), 16);
+}

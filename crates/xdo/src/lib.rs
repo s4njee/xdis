@@ -12,3 +12,4 @@ pub mod paths;
 pub mod remote;
 pub mod session;
 pub mod worker;
+pub mod xd;

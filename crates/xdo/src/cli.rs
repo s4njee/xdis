@@ -236,7 +236,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
 /// The configured workers, or the ones `--worker` names. The local worker's slots are `-j`, its
 /// configured count, or the CPU count minus two (at least one); an ssh worker's are its configured
 /// count or what it reports.
-fn worker_specs(
+pub(crate) fn worker_specs(
     config: &Config,
     only: &[String],
     jobs: Option<u16>,
@@ -309,7 +309,7 @@ fn comics_avif(
         .with_context(|| format!("read input {}", input.display()))?;
     let exec = match &job {
         crate::job::Job::Exec(e) => Some(e.clone()),
-        crate::job::Job::Comics => None,
+        _ => None,
     };
     if !(meta.is_dir() || (meta.is_file() && (exec.is_some() || is_archive(&input)))) {
         bail!(

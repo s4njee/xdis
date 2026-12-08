@@ -54,6 +54,9 @@ pub struct ExecSpec {
     #[serde(default)]
     pub env: Vec<(String, String)>,
     pub collect: Collect,
+    /// The path as fd printed it (`xd`).
+    #[serde(default)]
+    pub path: Option<String>,
     /// A non-zero exit fails the task (E9). Otherwise it is reported in the manifest (E13.5).
     #[serde(default)]
     pub fail_on_exit: bool,
@@ -347,6 +350,7 @@ mod tests {
             output: Some("out.txt".into()),
             env: vec![("XDO_TEST_VAR".into(), "set".into())],
             collect,
+            path: None,
             fail_on_exit: true,
         }
     }

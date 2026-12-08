@@ -14,6 +14,8 @@ pub enum Job {
     Comics,
     /// One command per matching file.
     Exec(Arc<ExecJob>),
+    /// `xd`: one command per path fd found (E13).
+    Xd(Arc<crate::xd::XdJob>),
 }
 
 impl Job {
@@ -22,6 +24,15 @@ impl Job {
         match self {
             Job::Comics => crate::comics::JOB,
             Job::Exec(_) => xdo_jobs::exec::JOB,
+            Job::Xd(_) => "xd",
+        }
+    }
+
+    /// The job name workers run tasks under.
+    pub fn task_job(&self) -> &'static str {
+        match self {
+            Job::Comics => crate::comics::JOB,
+            Job::Exec(_) | Job::Xd(_) => xdo_jobs::exec::JOB,
         }
     }
 
@@ -37,6 +48,20 @@ impl Job {
                 }
                 args
             }
+            // The command's program, when it is one (E13.8).
+            Job::Xd(x) => {
+                let mut args = vec!["--job".to_string(), xdo_jobs::exec::JOB.into()];
+                if let Some(program) = x
+                    .template
+                    .first()
+                    .and_then(|p| p.to_str())
+                    .filter(|p| !p.contains('{'))
+                {
+                    args.push("--tool".into());
+                    args.push(program.into());
+                }
+                args
+            }
         }
     }
 
@@ -48,6 +73,7 @@ impl Job {
                 let name = name.to_string_lossy().to_lowercase();
                 e.matches.iter().any(|g| glob_match(g, &name))
             }
+            Job::Xd(_) => false,
         }
     }
 }

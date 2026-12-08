@@ -249,12 +249,14 @@ pub enum Mode {
     Live,
     /// A summary line every `every`.
     Lines { every: Duration },
+    /// Nothing (`xd` on a pipe, E13.5).
+    Off,
 }
 
 impl Mode {
     /// Live when stderr is a terminal; `XDO_DISPLAY=live` or `XDO_DISPLAY=lines` decides instead,
     /// and `XDO_STATUS_INTERVAL` (seconds) sets how often a summary line is printed.
-    pub fn from_env() -> Mode {
+    pub fn from_env(quiet: bool) -> Mode {
         let every = std::env::var("XDO_STATUS_INTERVAL")
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
@@ -264,6 +266,7 @@ impl Mode {
             Ok("live") => Mode::Live,
             Ok("lines") => Mode::Lines { every },
             _ if io::stderr().is_terminal() => Mode::Live,
+            _ if quiet => Mode::Off,
             _ => Mode::Lines { every },
         }
     }
@@ -280,6 +283,8 @@ pub struct Display<W: Write> {
     last_summary: Instant,
     log: Option<RunLog>,
     verbose: bool,
+    /// Routine lines ([`Display::info`]) go to the run log only (`xd`).
+    quiet: bool,
 }
 
 impl<W: Write> Display<W> {
@@ -293,7 +298,27 @@ impl<W: Write> Display<W> {
             last_summary: Instant::now(),
             log: None,
             verbose: false,
+            quiet: false,
         }
+    }
+
+    pub fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
+    /// A routine line: shown unless quiet, and logged.
+    pub fn info(&mut self, line: impl std::fmt::Display) {
+        if self.quiet {
+            self.log_line("INFO", &line.to_string());
+        } else {
+            let _ = writeln!(self, "{line}");
+        }
+    }
+
+    /// Bytes shown whether quiet or not, such as a command's stderr.
+    pub fn loud(&mut self, bytes: &[u8]) {
+        let _ = self.write_all(bytes);
+        let _ = self.flush();
     }
 
     /// Copies every line, timestamped, to `path` (E10.2). `verbose` adds [`Display::debug`] lines.
@@ -339,6 +364,7 @@ impl<W: Write> Display<W> {
                         .is_none_or(|t| now.duration_since(t) >= REDRAW_EVERY)
             }
             Mode::Lines { every } => now.duration_since(self.last_summary) >= every,
+            Mode::Off => false,
         }
     }
 
@@ -367,6 +393,7 @@ impl<W: Write> Display<W> {
                 self.last_summary = now;
                 let _ = writeln!(self, "{}", snapshot.summary_line());
             }
+            Mode::Off => {}
         }
     }
 

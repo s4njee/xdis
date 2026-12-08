@@ -45,6 +45,26 @@ pub fn is_archive(p: &Path) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("cbz") || s.eq_ignore_ascii_case("zip"))
 }
 
+/// The `xdo` executable, which runs workers: this one, or the `xdo` beside `xd`.
+pub fn xdo_executable() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    if exe
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("xdo"))
+    {
+        return Ok(exe);
+    }
+    let sibling = exe.with_file_name("xdo");
+    if sibling.is_file() {
+        Ok(sibling)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no xdo beside {}", exe.display()),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

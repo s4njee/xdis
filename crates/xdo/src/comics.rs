@@ -175,6 +175,26 @@ struct Discovered {
 }
 
 fn discover(opts: &Options) -> anyhow::Result<Discovered> {
+    if let Job::Xd(x) = &opts.job {
+        // fd found them (E13.1); one that is gone by now is left out.
+        let mut paths: Vec<&PathBuf> = x.printed.keys().collect();
+        paths.sort();
+        let candidates = paths
+            .into_iter()
+            .filter_map(|p| {
+                let meta = p.symlink_metadata().ok()?;
+                Some(Candidate {
+                    path: p.clone(),
+                    stamp: FileStamp::from_metadata(&meta),
+                    dst: None,
+                })
+            })
+            .collect();
+        return Ok(Discovered {
+            candidates,
+            busy_czbtoavif_dirs: Vec::new(),
+        });
+    }
     let mut found = Vec::new();
     let mut busy = Vec::new();
     let dir_mode = opts.input.is_dir();
@@ -215,6 +235,7 @@ fn discover(opts: &Options) -> anyhow::Result<Discovered> {
         let extension = match &opts.job {
             Job::Comics => Some("cbz".to_string()),
             Job::Exec(e) => e.output_extension.clone(),
+            Job::Xd(_) => None,
         };
         let with_extension = |p: PathBuf| match &extension {
             Some(ext) => p.with_extension(ext),
@@ -384,6 +405,10 @@ fn plan_unit(job: &PlanJob) -> Result<Planned, String> {
             Err(e) => return Err(format!("check output path: {e}")),
         }
     }
+    if let Job::Xd(x) = &job.job {
+        return task::plan_xd(x, &job.src, job.stamp, &job.tasks_dir)
+            .map(|(tasks, stamp)| Planned::Tasks(tasks, Some(stamp)));
+    }
     if let Job::Exec(e) = &job.job {
         return task::plan_exec(e, &job.src, job.stamp, &job.tasks_dir)
             .map(|(tasks, stamp)| Planned::Tasks(tasks, Some(stamp)));
@@ -422,8 +447,13 @@ struct PackJob {
 }
 
 enum Packed {
-    Part { size: u64, xxh3: String },
+    Part {
+        size: u64,
+        xxh3: String,
+    },
     NotSmaller,
+    /// An xd command finished and what it made is published.
+    Xd(task::XdDone),
 }
 
 fn pack_unit(job: &PackJob) -> Result<Packed, String> {
@@ -742,6 +772,8 @@ struct Driver<'a, W: Write> {
     /// Tasks waiting out a retry backoff.
     delayed: Vec<(Instant, Ready)>,
     summary: Summary,
+    /// xd prints only what commands print (E13.5): set when a failure was already shown that way.
+    failure_shown: bool,
     settled: usize,
     mismatch: mismatch::State,
     /// Pages encoded by this invocation (E10.1).
@@ -786,7 +818,9 @@ pub fn run(
     ledger.end_open_sessions(&run.id, "coordinator restarted")?;
     let workers = make_workers(opts, &layout)?;
     let mismatch = mismatch::State::load(ledger, &run.id)?;
-    let mut out = Display::new(out, display::Mode::from_env());
+    let quiet = matches!(opts.job, Job::Xd(_));
+    let mut out = Display::new(out, display::Mode::from_env(quiet));
+    out.set_quiet(quiet);
     let log = opts.state_dir.join("logs").join(format!("{}.log", run.id));
     match out.log_to(&log, opts.verbose) {
         Ok(()) => out.log_line(
@@ -816,6 +850,7 @@ pub fn run(
         open: HashMap::new(),
         ready: BTreeSet::new(),
         delayed: Vec::new(),
+        failure_shown: false,
         summary: Summary {
             files: matches!(opts.job, Job::Exec(_)),
             ..Summary::default()
@@ -1345,7 +1380,8 @@ impl<W: Write> Driver<'_, W> {
         match result {
             Ok(connected) => {
                 if let Some(exe) = &connected.installed {
-                    let _ = writeln!(self.out, "Installed xdo on worker {}: {exe}", w.name);
+                    self.out
+                        .info(format_args!("Installed xdo on worker {}: {exe}", w.name));
                 }
                 let id = connected.session.id.clone();
                 w.session = Some(connected.session);
@@ -1579,13 +1615,14 @@ impl<W: Write> Driver<'_, W> {
     /// encoded on the baseline are left for baseline-like workers (E8.6).
     fn take_ready(&mut self, wi: usize) -> anyhow::Result<Option<(Ready, i64)>> {
         let baseline_like = self.baseline_like(wi);
+        let remote = self.workers[wi].remote.is_some();
         loop {
             let found = self.ready.iter().copied().find(|r| {
-                baseline_like
-                    || !self
-                        .open
-                        .get(&r.unit)
-                        .is_some_and(|u| u.baseline_only.contains(&r.idx))
+                let Some(u) = self.open.get(&r.unit) else {
+                    return true;
+                };
+                (baseline_like || !u.baseline_only.contains(&r.idx))
+                    && !(remote && u.chunks[r.idx as usize].local_only(&self.opts.job))
             });
             let Some(next) = found else { break };
             self.ready.remove(&next);
@@ -1660,9 +1697,12 @@ impl<W: Write> Driver<'_, W> {
         let f = worker.in_flight.get_mut(&task_id).expect("leased");
         let unit = &self.open[&f.unit];
         let chunk = &unit.chunks[f.idx as usize];
-        let spec = chunk.to_value();
+        let (spec, cwd) = chunk.for_worker(&self.opts.job, worker.remote.is_none());
         let dirs = self.layout.task_dirs(task_id, f.unit, f.idx);
-        let wdirs = worker.transport.worker_dirs(worker.scratch.as_deref(), &dirs)?;
+        let mut wdirs = worker.transport.worker_dirs(worker.scratch.as_deref(), &dirs)?;
+        if let Some(cwd) = cwd {
+            wdirs.input = cwd;
+        }
         f.stage = Stage::Sent;
         f.deadline = Some(Instant::now() + chunk.timeout(&self.opts.job, self.opts.page_timeout));
         let epoch = f.lease.epoch;
@@ -1670,7 +1710,7 @@ impl<W: Write> Driver<'_, W> {
         let sent = session.send(&ToWorker::RunTask {
             task_id,
             epoch,
-            job: self.opts.job.name().into(),
+            job: self.opts.job.task_job().into(),
             spec,
             input_dir: wdirs.input,
             output_dir: wdirs.output,
@@ -1916,7 +1956,8 @@ impl<W: Write> Driver<'_, W> {
                         return self.lose_worker(wi, "the worker reported no scratch directory");
                     };
                     w.scratch = Some(scratch);
-                    let _ = writeln!(self.out, "Worker {} connected: {} slots.", w.name, w.slots);
+                    self.out
+                        .info(format_args!("Worker {} connected: {} slots.", w.name, w.slots));
                 }
                 return self.on_fingerprint(wi, &fingerprint, false);
             }
@@ -2207,6 +2248,21 @@ impl<W: Write> Driver<'_, W> {
         self.ledger.set_unit_state(id, UnitState::Finalizing)?;
         let unit = self.open.get_mut(&id).expect("open");
         unit.phase = Phase::Packing;
+        if let Job::Xd(x) = &self.opts.job {
+            let finish = task::XdFinish {
+                job: x.clone(),
+                done_dir: self.layout.done(id, 0),
+                src: unit.record.path.clone(),
+                stamp: unit.record.stamp,
+                printed: x.printed.get(&unit.record.path).cloned().unwrap_or_default(),
+            };
+            spawn_unit_work(
+                &self.events_tx,
+                move || task::finish_xd(&finish).map(Packed::Xd),
+                move |result| Event::Packed { unit: id, result },
+            );
+            return Ok(());
+        }
         let job = PackJob {
             src: unit.record.path.clone(),
             stamp: unit.record.stamp,
@@ -2244,6 +2300,37 @@ impl<W: Write> Driver<'_, W> {
                 UnitEnd::Failed(e)
             }
             Ok(Packed::NotSmaller) => UnitEnd::Skipped(SkipReason::NotSmaller),
+            Ok(Packed::Xd(done)) => {
+                // The command's output, in one block (E13.5).
+                self.out.erase();
+                {
+                    let mut stdout = io::stdout().lock();
+                    let _ = stdout.write_all(&done.stdout);
+                    let _ = stdout.flush();
+                }
+                self.out.loud(&done.stderr);
+                for note in &done.notes {
+                    self.out.loud(format!("{note}\n").as_bytes());
+                }
+                match done.conflict {
+                    Some(c) => {
+                        self.out.loud(format!("xd: {c}\n").as_bytes());
+                        self.log_error(&path, &c);
+                        self.failure_shown = true;
+                        self.settle(id, &path, UnitEnd::Failed(c))?;
+                        // The remote results stay in staging for inspection.
+                        return Ok(());
+                    }
+                    None if done.exit != 0 => {
+                        self.failure_shown = true;
+                        UnitEnd::Failed(format!("the command exited with {}", done.exit))
+                    }
+                    None => UnitEnd::Committed {
+                        bytes_before: unit.record.stamp.size,
+                        bytes_after: unit.record.stamp.size,
+                    },
+                }
+            }
             Ok(Packed::Part { size, xxh3 }) => {
                 let part = self.layout.part(id, unit.publish_to());
                 match self.publish(&unit, &part, size, xxh3) {
@@ -2369,7 +2456,14 @@ impl<W: Write> Driver<'_, W> {
         };
         // Only conversions and failures are worth a line each; skips are counted in the summary.
         if !matches!(end, UnitEnd::Skipped(_)) {
-            let _ = writeln!(self.out, "{line}");
+            self.out.info(&line);
+        }
+        // xd is quiet, but a file that failed without its command saying why must not pass unseen.
+        let shown = std::mem::take(&mut self.failure_shown);
+        if let (UnitEnd::Failed(e), Job::Xd(x), false) = (&end, &self.opts.job, shown) {
+            let printed = x.printed.get(path).map_or(path, Path::new);
+            self.out
+                .loud(format!("xd: {}: {e}\n", printed.display()).as_bytes());
         }
         Ok(())
     }

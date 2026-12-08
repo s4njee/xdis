@@ -136,7 +136,8 @@ impl<W: Write> Driver<'_, W> {
             self.ledger.set_baseline(&run, &fp.to_json().to_string())?;
             self.ledger
                 .set_approval(&run, &fp.id, &name, Decision::Baseline)?;
-            let _ = writeln!(self.out, "Baseline fingerprint: {} (worker {name}).", fp.id);
+            self.out
+                .info(format_args!("Baseline fingerprint: {} (worker {name}).", fp.id));
             self.mismatch.baseline = Some(fp);
             return self.approve(wi);
         };
