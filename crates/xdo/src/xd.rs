@@ -401,6 +401,10 @@ fn run(xa: XdArgs) -> anyhow::Result<u8> {
         return Ok(exit::OK);
     }
     let config = Config::load(std::env::var_os("XDO_CONFIG").as_deref().map(Path::new))?;
+    // Before fd or any worker starts, so that everything xd runs here inherits it.
+    if let Some(n) = config.coordinator.cores {
+        crate::cpus::limit_to_cores(n as usize)?;
+    }
     let fd = fd_program(&config);
     let Some(template) = xa.exec.clone().filter(|_| !xa.batch && !xa.local_only) else {
         // Plain fd: no -x, -X (E13.7), or --xd-local-only.

@@ -31,6 +31,8 @@ pub struct Coordinator {
     pub xs_rs_path: HostPath,
     /// `fd` for `xd` (E13); `None` means `fd` from `PATH`.
     pub fd_path: Option<HostPath>,
+    /// Physical cores xdo may use on this host, everything it starts included; `None` for all.
+    pub cores: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +127,7 @@ struct RawConfig {
 struct RawCoordinator {
     xs_rs_path: Option<String>,
     fd_path: Option<String>,
+    cores: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +166,7 @@ impl Config {
             coordinator: Coordinator {
                 xs_rs_path: HostPath(DEFAULT_XS_RS.into()),
                 fd_path: None,
+                cores: None,
             },
             workers: vec![Worker {
                 name: "local".into(),
@@ -202,7 +206,16 @@ impl Config {
         let raw_coord = raw.coordinator.unwrap_or(RawCoordinator {
             xs_rs_path: None,
             fd_path: None,
+            cores: None,
         });
+        let cores = match raw_coord.cores {
+            None => None,
+            Some(n) if (1..=1024).contains(&n) => Some(n as u32),
+            Some(n) => {
+                errors.push(format!("coordinator.cores: must be between 1 and 1024 (got {n})"));
+                None
+            }
+        };
         let xs_rs_path = HostPath::parse(
             "coordinator.xs_rs_path",
             raw_coord.xs_rs_path.as_deref().unwrap_or(DEFAULT_XS_RS),
@@ -326,6 +339,7 @@ impl Config {
             coordinator: Coordinator {
                 xs_rs_path: xs_rs_path.expect("no errors"),
                 fd_path,
+                cores,
             },
             workers,
         })
@@ -484,5 +498,17 @@ mod tests {
     fn missing_explicit_file_is_an_error() {
         let err = Config::load(Some(Path::new("/nonexistent/xdo.toml"))).unwrap_err();
         assert!(matches!(err, ConfigError::Read { .. }));
+    }
+
+    #[test]
+    fn cores_limit_this_host() {
+        let c = Config::parse("[coordinator]\ncores = 8\n", "t").unwrap();
+        assert_eq!(c.coordinator.cores, Some(8));
+        assert_eq!(Config::parse("", "t").unwrap().coordinator.cores, None);
+        let Err(ConfigError::Invalid { problems, .. }) = Config::parse("[coordinator]\ncores = 0\n", "t")
+        else {
+            panic!("cores = 0 accepted");
+        };
+        assert!(problems[0].starts_with("coordinator.cores:"), "{problems:?}");
     }
 }

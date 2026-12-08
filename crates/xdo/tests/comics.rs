@@ -2450,3 +2450,85 @@ fn slow_commits_do_not_hold_up_the_run() {
     assert_all_converted(&env, 4, 6);
     assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }
+
+/// How many CPUs a `Cpus_allowed_list` value such as `8-15,24-31` names.
+fn cpu_count(list: &str) -> usize {
+    list.split(',')
+        .map(|r| match r.split_once('-') {
+            Some((a, b)) => b.parse::<usize>().unwrap() - a.parse::<usize>().unwrap() + 1,
+            None => 1,
+        })
+        .sum()
+}
+
+/// Runs one book with `config` and `args`, and returns the CPU lists the encoders ran on.
+fn encoder_cpus(config: &str, args: &[&str]) -> (String, std::collections::BTreeSet<String>) {
+    let env = Env::new();
+    book(&env.lib().join("Book 0.cbz"), 4);
+    let real = env.path().join("avifenc-real");
+    std::fs::rename(env.path().join("avifenc"), &real).unwrap();
+    let log = env.path().join("cpus.log");
+    script(
+        &env.path().join("avifenc"),
+        &format!(
+            "#!/bin/sh\nsed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.display()
+        ),
+    );
+    std::fs::write(env.path().join("xdo.toml"), config).unwrap();
+    let mut all = vec![
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    all.extend_from_slice(args);
+    let out = env.xdo(&all, &[]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_all_converted(&env, 1, 4);
+    let seen = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    (err, seen)
+}
+
+/// `[coordinator] cores` keeps xdo and every encoder it starts on that many physical cores, and
+/// `--cores` overrides it.
+#[test]
+fn cores_keep_the_encoders_on_that_many_cores() {
+    let local = "[[worker]]\nname = \"local\"\nkind = \"local\"\nslots = 2\n";
+    let smt = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/core_cpus_list")
+        .map_or(1, |l| cpu_count(l.trim()));
+
+    let (err, seen) = encoder_cpus(&format!("[coordinator]\ncores = 1\n\n{local}"), &[]);
+    assert!(err.contains("xdo: using 1 core here (CPUs "), "{err}");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let one = seen.first().unwrap();
+    assert!(cpu_count(one) <= smt, "{one}");
+    assert!(err.contains(&format!("(CPUs {one})")), "{err}");
+
+    let (err, seen) = encoder_cpus(&format!("[coordinator]\ncores = 1\n\n{local}"), &["--cores", "2"]);
+    assert!(err.contains("xdo: using 2 cores here"), "{err}");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let two = seen.first().unwrap();
+    assert!(
+        cpu_count(two) > cpu_count(one) && cpu_count(two) <= 2 * smt,
+        "{two}"
+    );
+
+    // Without a limit, xdo stays on whatever it was given.
+    let (err, seen) = encoder_cpus(local, &[]);
+    assert!(!err.contains("xdo: using"), "{err}");
+    let mine = std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:").map(|v| v.trim().to_string()))
+        .unwrap();
+    assert_eq!(seen, [mine].into_iter().collect(), "");
+}

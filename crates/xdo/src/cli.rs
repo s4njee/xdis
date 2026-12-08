@@ -150,6 +150,10 @@ struct ComicsAvifArgs {
     /// Most archives planned and staged at once (fewer are opened when the encoders have enough work)
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=256))]
     open_units: u16,
+    /// Physical cores xdo may use on this machine, its encoders, packing and transfers included
+    /// [default: `cores` in [coordinator], or all]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    cores: Option<u16>,
     /// Pages encoded at once on this machine [default: the local worker's slots]
     #[arg(short = 'j', long, value_parser = clap::value_parser!(u16).range(1..=1024))]
     jobs: Option<u16>,
@@ -300,6 +304,13 @@ fn comics_avif(
     verbose: bool,
     job: crate::job::Job,
 ) -> anyhow::Result<u8> {
+    // Before anything starts a thread or a process, so that all of them inherit it.
+    let cores = args.cores.map(u32::from).or(config.coordinator.cores);
+    if let Some(n) = cores {
+        let cpus = crate::cpus::limit_to_cores(n as usize)?;
+        let noun = if n == 1 { "core" } else { "cores" };
+        eprintln!("xdo: using {n} {noun} here (CPUs {})", crate::cpus::list(&cpus));
+    }
     let input = args
         .input
         .canonicalize()

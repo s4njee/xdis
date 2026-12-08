@@ -6,6 +6,10 @@
 xs_rs_path = "/home/sanjee/.local/bin/xs-rs"
 # fd, for `xd` (plan.md E13). Omit to use fd from PATH.
 fd_path = "/usr/bin/fd"
+# Physical cores xdo may use on this host: the coordinator, the local worker's encoders, packing,
+# verification and xs-rs all stay on them (their SMT threads included, one L3 cache group at a
+# time, starting from the last). `--cores` overrides it. Omit for all of them.
+# cores = 8
 
 [[worker]]
 name = "local"
