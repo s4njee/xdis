@@ -907,7 +907,9 @@ Step 8 notes (E13, `xd`):
 6. *Done (`xdo doctor` came with step 7).* **E8**: mismatch detection and prompts.
 7. *Done.* **E10**: the display and the remaining commands, including `xdo doctor` from E8.4.
 8. *Done, except E9.2.* **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
-9. **E12.3**: real acceptance, then the full Dekai run.
+9. **E12.3**: real acceptance, then the full Dekai run. *Blocked:* on 2026-12-08 neither apollo nor the Mac
+   answered ssh (port 22 timed out), and the installs in `docs/hosts.md` are still to do. The runbook is
+   `docs/acceptance.md`.
 
 Do not start the full-library run until E7.3, E6.3 and E12.3 pass.
 

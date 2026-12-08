@@ -1,7 +1,8 @@
 # Hosts
 
-What each machine needs before xdo can use it (plan.md E0.2 and E0.3). `xdo doctor` (E10.3) will check
-all of this automatically. Until it exists, use the checks below.
+What each machine needs before xdo can use it (plan.md E0.2 and E0.3). Once a worker is in the config,
+`xdo doctor` checks it: it connects, compares fingerprints against the first worker, and round-trips 64 KiB
+over xs-rs. The manual checks below come first, for a worker that is not set up yet.
 
 ## Coordinator: this box
 
@@ -16,7 +17,8 @@ CachyOS on a Ryzen 9 7950X (32 threads). It owns the data (`tank` at `/mnt/raid6
 
 M1 Max MacBook Pro: macOS 26.6.2, arm64, 10 cores, 64 GB. Use it for every two-host test until
 apollo is back. Observed on 2026-12-08: passwordless ssh works, and `cargo`, `brew` and `ffmpeg` are
-installed. `avifenc`, `avifdec`, `magick`, `fd` and `xs-rs` are missing.
+installed. `avifenc`, `avifdec`, `magick`, `fd` and `xs-rs` are missing. Later the same day, ssh to port 22
+timed out (the Mac asleep or off the network?).
 
 ```bash
 ssh 192.168.2.1 brew install libavif imagemagick fd
