@@ -18,7 +18,7 @@ pub struct FailureRecord {
     pub path: PathBuf,
     pub size: u64,
     pub mtime_ns: i64,
-    /// Hex xxh3-64 of the whole file; `None` until it has been read.
+    /// xxh3-128 of the whole file, as 32 hex digits; `None` until it has been read.
     pub xxh3: Option<String>,
     pub error: String,
     pub run_id: String,

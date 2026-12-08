@@ -10,7 +10,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// Version 3: archives a job could not convert, shared by all runs (plan.md step 10). A run skips
 /// a file listed here while its size and mtime still match, so neither a resume nor a new run
-/// encodes it again; `xxh3` (hex, of the whole file) identifies the content for processing it
+/// encodes it again; `xxh3` (xxh3-128 of the whole file, in hex) identifies the content for processing it
 /// later. Failed units already in the ledger are carried over, unhashed.
 const V3: &str = r#"
 CREATE TABLE failures (

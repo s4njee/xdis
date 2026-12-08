@@ -453,11 +453,23 @@ fn failures(db: &Path, job: Option<&str>, tsv: bool) -> anyhow::Result<u8> {
     }
     let ledger = Ledger::open_read_only(db)?;
     let failures = ledger.failures(job)?;
-    let mut out = std::io::stdout().lock();
+    match write_failures(&mut std::io::stdout().lock(), &failures, tsv) {
+        // `xdo failures | head` is not an error.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(exit::OK),
+        Err(e) => Err(e.into()),
+        Ok(()) => Ok(exit::OK),
+    }
+}
+
+fn write_failures(
+    out: &mut impl Write,
+    failures: &[xdo_ledger::FailureRecord],
+    tsv: bool,
+) -> std::io::Result<()> {
     if tsv {
         // Tabs and newlines inside a field would break the format; they become spaces.
         let field = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        for f in &failures {
+        for f in failures {
             writeln!(
                 out,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -471,13 +483,12 @@ fn failures(db: &Path, job: Option<&str>, tsv: bool) -> anyhow::Result<u8> {
                 field(f.error.lines().next().unwrap_or(""))
             )?;
         }
-        return Ok(exit::OK);
+        return Ok(());
     }
     if failures.is_empty() {
-        println!("No failures recorded.");
-        return Ok(exit::OK);
+        return writeln!(out, "No failures recorded.");
     }
-    for f in &failures {
+    for f in failures {
         writeln!(
             out,
             "{}  {:>10}  {}  {}  {}\n    {}",
@@ -501,7 +512,7 @@ fn failures(db: &Path, job: Option<&str>, tsv: bool) -> anyhow::Result<u8> {
             "{unhashed} are not hashed yet: the next run over their folder hashes them."
         )?;
     }
-    Ok(exit::OK)
+    Ok(())
 }
 
 fn runs(db: &Path) -> anyhow::Result<u8> {

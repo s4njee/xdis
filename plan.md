@@ -980,7 +980,9 @@ Step 10 notes (2026-12-08, the full Dekai run):
   - Tests: unit tests for the choice, and `cores_keep_the_encoders_on_that_many_cores`, which reads
     each encoder's `Cpus_allowed_list`.
 - How czbtoavif's options map to xdo:
-  - `--comics 4` becomes `--open-units 4`: at most 4 archives planned and staged at once.
+  - `--comics 4` became `--open-units 4`: at most 4 archives planned and staged at once. The user
+    raised it to 16 (xdo's default) once 4 turned out to leave apollo idle (see "Apollo's idle
+    gaps" below).
   - `--jobs 4` (pages encoded at once) is replaced by what the user asked for: on apollo, the slots it
     reports (24, all 12 cores); here, the 14 automatic slots inside the 8 pinned cores.
 - The config is `~/.config/xdo/xdo.toml`:
@@ -1003,12 +1005,15 @@ Step 10 notes (2026-12-08, the full Dekai run):
 
   ```
   target/release/xdo run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
-      --open-units 4 --accept-mismatch cfdfb9dfd48604bb
+      --open-units 16 --accept-mismatch 093a90962b5886f2 --accept-mismatch 8a732d20e985c86c
   ```
 
   - `xdo doctor` shows apollo's fingerprint differing only in version strings (dav1d, aom and
     ImageMagick patch levels). All four calibration images are identical.
-  - The ID includes `xdo.git`. After a rebuild, run `xdo doctor` again for the new ID.
+  - The ID includes `xdo.git`. After a rebuild, run `xdo doctor` again for the new IDs. The run keeps
+    its first baseline, so this machine's own worker needs accepting as well as apollo.
+  - Only one session should start or stop the run. Two sessions restarted it independently on
+    2026-12-08 with different settings.
   - Resume with the same command. The first Ctrl-C drains, and a second aborts.
   - The ledger is `~/.local/state/xdo/xdo.db`, on the `zpcachyos` pool, not `tank`.
   - Don't `pacman -Syu` apollo during the run: it would revert the CachyOS libavif (`docs/hosts.md`),
@@ -1100,6 +1105,40 @@ Step 10 notes (2026-12-08, the full Dekai run):
   - `XDO_DISPLAY=live` keeps the inline view, and so does `xd`, whose commands' output must stay
     on screen.
   - ratatui 0.30 is used without its default features, crossterm only.
+- Apollo's idle gaps (asked 2026-12-08: "sometimes the 12core machine goes idle, this is not a
+  network thing is it?"): not the network. Sampled every 3 s for 4 minutes, the 10G link never went
+  above 16 MiB/s, and when apollo went idle, so did this machine's encoders.
+  - One bad page fails a whole archive (czbtoavif's rule). xdo then cancels every task of that
+    archive still in flight. For "Ah! My Goddess" that was page 3,951, after 406 tasks, and the 38
+    tasks running on both machines were all its own.
+  - With `--open-units 4`, the next archives then had to be planned (read and extracted on the
+    scrubbing `tank`) before anything could be sent. That left both machines idle for 15-45 s, twice
+    in 4 minutes.
+  - With `--open-units 16`, planning keeps ahead, and both machines stay full (apollo 24/24 at 99%).
+- Failures are final, and recorded by hash (asked 2026-12-08: "if there are failures, i want it
+  hashed and marked somewhere to be processed at a later time", and "Ctrl-C and restarting shouldnt
+  try reencoding failures"):
+  - Before, a resume reset every failed archive to pending (`reconcile`), so a Ctrl-C and restart
+    encoded them all again. The restart with `--open-units 16` did that to about 60 failures.
+  - Now a failed archive stays failed across a resume while its size and mtime are unchanged. A
+    changed (repaired) file is encoded again.
+  - Ledger V3 adds `failures`, shared by all runs: job, path, size, mtime, error, run, and the xxh3-128
+    of the whole file. The hash is read on a thread after the archive fails, two at a time. Failures
+    recorded without one (by an older xdo, or a run that stopped first) are hashed at the next start.
+    The migration carries failed units over.
+  - Every run, new or resumed, leaves the files in the record alone ("failed before (not
+    retried)"). It says how many at the start, and forgets a file once it converts.
+  - `xdo failures` lists them (`--tsv` for scripts: job, xxh3, size, mtime_ns, failed_at, run, path,
+    error). `--retry-failures` encodes them again.
+  - A run with failures stays active, and keeps its `errors.log`. The exit code is 1 only when this
+    invocation had new failures. `xd` is not affected: like fd, it runs every command each time.
+  - Tests: `a_failed_page_keeps_the_original_and_is_not_encoded_again` (resume, `--fresh`,
+    `--retry-failures`, the record and its hash), `a_changed_file_is_no_longer_a_known_failure`,
+    and ledger tests for the record and the V3 upgrade.
+  - The roughly 60 failures the restart had reset were put back by hand, from the run's
+    `errors.log`: 51 archives, after a backup to `~/.local/state/xdo/xdo-before-restore-20261208.db`.
+    The next start reported "51 files failed before and are left alone", and the record then held
+    95, all hashed.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
