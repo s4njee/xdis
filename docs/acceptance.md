@@ -1,6 +1,6 @@
 # Real acceptance (plan.md E12.3)
 
-The manual run that must pass before xdo touches the full Dekai library. It needs both workers set up as
+The manual run that must pass before xdis touches the full Dekai library. It needs both workers set up as
 in `hosts.md`, and someone at apollo's network cable. It never runs against the live Dekai tree: every
 step works on copies.
 
@@ -8,10 +8,10 @@ step works on copies.
 
 `tank` must be otherwise quiet: no scrub (`zpool status tank`), no czbtoavif, and no other heavy jobs.
 On 2026-12-08 a scrub plus czbtoavif held ZFS writes to about 12 MB/s, and the run could not finish.
-Keep the ledger off `tank` (the default, `~/.local/state/xdo`, is on `/home`).
+Keep the ledger off `tank` (the default, `~/.local/state/xdis`, is on `/home`).
 
 ```bash
-xdo doctor
+xdis doctor
 ```
 
 Every worker must connect, and the 64 KiB xs-rs probe must pass. A fingerprint difference is expected for
@@ -20,12 +20,12 @@ the Mac (`hosts.md`). For apollo there should be none.
 ## 1. The set
 
 Make three copies of the same 50 unconverted archives, including the largest one available (on
-2026-12-08 that was Detective Conan, 23.8 GB). The set picked then is in `/mnt/raid6/xdo-accept/set.tsv`: `a/` for xdo
-with interruptions, `b/` for an uninterrupted xdo run, and `c/` for czbtoavif. An archive is unconverted
+2026-12-08 that was Detective Conan, 23.8 GB). The set picked then is in `/mnt/raid6/xdis-accept/set.tsv`: `a/` for xdis
+with interruptions, `b/` for an uninterrupted xdis run, and `c/` for czbtoavif. An archive is unconverted
 when it still has JPEG or PNG members.
 
 ```bash
-export ACC=/mnt/raid6/xdo-accept DEKAI="/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]"
+export ACC=/mnt/raid6/xdis-accept DEKAI="/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]"
 ```
 
 ```bash
@@ -45,7 +45,7 @@ Check first that the names in `set.txt` are unique: the copies are flat.
 ## 2. The uninterrupted reference and the throughput
 
 ```bash
-time xdo run comics-avif --in-place "$ACC/b"
+time xdis run comics-avif --in-place "$ACC/b"
 ```
 
 ```bash
@@ -65,10 +65,10 @@ Run on `a`, and after each step run the same command again. It must say it is re
 1. Ctrl-C once while tasks are in flight. The run drains and exits with 130.
 2. Ctrl-C twice. The run aborts and exits with 130.
 3. Unplug apollo's cable for 60 s mid-run, then plug it back. The run must carry on, with apollo's tasks
-   requeued (`xdo status` shows them), and finish.
+   requeued (`xdis status` shows them), and finish.
 
 ```bash
-xdo run comics-avif --in-place "$ACC/a"
+xdis run comics-avif --in-place "$ACC/a"
 ```
 
 ## 4. The result
@@ -81,8 +81,8 @@ only archives that the same group encoded):
 for f in "$ACC"/b/*; do diff <(unzip -lv "$f" | awk 'NR>3 && NF>=8 {print $7, $8}') <(unzip -lv "$ACC/a/${f##*/}" | awk 'NR>3 && NF>=8 {print $7, $8}') > /dev/null || echo "differs: ${f##*/}"; done
 ```
 
-No output means every member has the same CRC-32 and name in the same order. `xdo status` must show the
-runs completed, and `xdo clean` must find nothing left behind.
+No output means every member has the same CRC-32 and name in the same order. `xdis status` must show the
+runs completed, and `xdis clean` must find nothing left behind.
 
 ## 5. xd on two hosts (E13)
 

@@ -1,8 +1,19 @@
-# xdo: implementation plan
+# xdis: implementation plan
 
-xdo is a distributed, fault-tolerant batch runner written in Rust. v1 converts comic archives (CBZ/ZIP) to AVIF
+xdis is a distributed, fault-tolerant batch runner written in Rust. v1 converts comic archives (CBZ/ZIP) to AVIF
 across two machines. It is also built to run other batch jobs, starting with per-file ffmpeg. It replaces the
 single-host tool [`czbtoavif.rs`](czbtoavif.rs) and must keep that tool's output rules (see E2).
+
+**Renamed from xdo (2026-12-08).** The project, crates, binary (`xdis`; `xd` keeps its name) and
+environment variables (`XDIS_*`) were renamed; the folder is still `~/Projects/xdo`. State from before the
+rename keeps working, so runs started as xdo resume:
+- A tree with a `.xdo` directory and no `.xdis` keeps using `.xdo`. Its lock is the same file, so an old build
+  and a new one never run on one tree at once. Scans skip both names.
+- The ledger is `~/.local/state/xdis/xdis.db`, or `~/.local/state/xdo/xdo.db` when only that exists; the run
+  logs sit beside it. The config is `~/.config/xdis/xdis.toml`, or `~/.config/xdo/xdo.toml` likewise.
+- Each `XDO_*` variable is read as `XDIS_*` unless that is set too (`xdis::legacy_env`).
+- New default scratch on ssh workers is `~/.cache/xdis`; old `~/.cache/xdo` folders can be removed by hand.
+- `XDO-nn` story IDs and `plan-xdo.md` belong to xs-rs (`../xsyncv4`) and keep their names.
 
 This plan is written so that an agent with no prior context can implement it. Read **Context**, **Decisions** and
 **Architecture** before starting any epic. Every story has acceptance criteria. A story is done only when they pass.
@@ -33,9 +44,9 @@ worker must build and run on macOS (`flock`, `statvfs` and process groups all ex
 
 - The first target is `/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]/`. It holds thousands of CBZ files in
   about 3,400 directories. Single archives can exceed 1,200 pages.
-- `czbtoavif` is converting this tree in place right now. Books it has finished contain only `.avif` pages. xdo
+- `czbtoavif` is converting this tree in place right now. Books it has finished contain only `.avif` pages. xdis
   must treat those books as done without any record of the earlier run (story E2.1).
-- Never run xdo against a tree while `czbtoavif` is also converting it (story E1.4 guards against this).
+- Never run xdis against a tree while `czbtoavif` is also converting it (story E1.4 guards against this).
 
 ### Existing code
 
@@ -43,9 +54,9 @@ worker must build and run on macOS (`flock`, `statvfs` and process groups all ex
   member safety, naming, encoder arguments, verification, packing and publication. Keep the file in the repo for
   reference. Do not build it as part of the workspace.
 - **xs-rs** is the Rust rsync work-alike in `../xsyncv4/rs/`: the maintained implementation, with the integration
-  line on `main`. xdo runs it as a subprocess for every byte that crosses the network, using the rsync-style CLI
+  line on `main`. xdis runs it as a subprocess for every byte that crosses the network, using the rsync-style CLI
   with `--files-from`, `--progress=json` and `--no-fallback`. The deprecated C++ `xs` in `../xsyncv4/src/` and its
-  `--app` protocol are **not** used. `~/Projects/xsyncv4-rs*` are stale copies; ignore them. The changes xdo needs
+  `--app` protocol are **not** used. `~/Projects/xsyncv4-rs*` are stale copies; ignore them. The changes xdis needs
   from xs-rs are planned in `../xsyncv4/plan-xdo.md` (stories `XDO-nn`).
 
 ## 2. Decisions already made
@@ -60,7 +71,7 @@ These were settled with the owner. Do not reopen them in v1.
    on the coordinator, which pushes inputs and pulls results. The local worker reads and writes coordinator staging
    directly and does not use xs-rs. A library and session form of xs-rs (XDO-06) may replace the subprocess later,
    behind the same `Transport` trait.
-4. **Control plane:** the coordinator starts each remote worker as `ssh <host> <xdo-path> worker --stdio` and
+4. **Control plane:** the coordinator starts each remote worker as `ssh <host> <xdis-path> worker --stdio` and
    speaks NDJSON over that channel. The local worker is the same binary, started as a child process with
    pipes. There are no listening sockets, no HTTP and no shared filesystem.
 5. **Unit of work for comics:** a task is a **chunk of pages** (default 12) from one archive, not a whole
@@ -86,7 +97,7 @@ These were settled with the owner. Do not reopen them in v1.
 | **Task** | A piece of a unit that a worker executes: a chunk of pages, or a whole file for per-file jobs. |
 | **Session** | One live connection between the coordinator and one worker process. It ends when the channel closes. |
 | **Slot** | One concurrent task on a worker. Each task runs its tools single-threaded (`avifenc --jobs 1`). |
-| **Fingerprint** | A worker's reported identity: xdo build, tool versions, environment, and the calibration output hash (E8). |
+| **Fingerprint** | A worker's reported identity: xdis build, tool versions, environment, and the calibration output hash (E8). |
 | **Staging** | The coordinator's private directory for extracted pages, received results and packed archives. |
 | **Scratch** | A worker's private directory for task inputs and outputs. |
 
@@ -95,11 +106,11 @@ These were settled with the owner. Do not reopen them in v1.
 ```
 coordinator host                                                     apollo
 ┌─────────────────────────────────────────────────────────────┐      ┌──────────────────────────┐
-│ xdo run …                                                    │      │ xdo worker --stdio       │
+│ xdis run …                                                    │      │ xdis worker --stdio       │
 │  ├─ scanner ─► ledger (SQLite) ◄─ scheduler ─► display       │ ssh  │  ├─ slots × 24           │
 │  ├─ planner: extract pages into staging task directories     │◄────►│  │   avifenc / avifdec    │
 │  ├─ transport: local | xs-rs (push in/, pull out/) ──────────┼xs-rs►│  └─ scratch:             │
-│  ├─ finalizer: pack, verify, commit (atomic rename)          │      │     ~/.cache/xdo/<run>/  │
+│  ├─ finalizer: pack, verify, commit (atomic rename)          │      │     ~/.cache/xdis/<run>/  │
 │  └─ local worker (child process, stdio) slots × 30           │      └──────────────────────────┘
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -107,15 +118,15 @@ coordinator host                                                     apollo
 ### Workspace layout
 
 ```
-xdo/
+xdis/
   Cargo.toml            workspace
   crates/
-    xdo-proto/          control-plane message types (serde) and protocol version constant
-    xdo-ledger/         SQLite schema, migrations, typed queries
-    xdo-jobs/           the Job trait; comics_avif; command (per-file template)
-    xdo-zip/            ZIP planning, extraction, packing and verification for comics (port of ZIP_HELPER)
-    xdo-transport/      the Transport trait; LocalTransport; XsRsTransport (runs the xs-rs CLI)
-    xdo/                binaries: `xdo` (CLI, coordinator, worker, scheduler, signals, display) and `xd` (E13)
+    xdis-proto/          control-plane message types (serde) and protocol version constant
+    xdis-ledger/         SQLite schema, migrations, typed queries
+    xdis-jobs/           the Job trait; comics_avif; command (per-file template)
+    xdis-zip/            ZIP planning, extraction, packing and verification for comics (port of ZIP_HELPER)
+    xdis-transport/      the Transport trait; LocalTransport; XsRsTransport (runs the xs-rs CLI)
+    xdis/                binaries: `xdis` (CLI, coordinator, worker, scheduler, signals, display) and `xd` (E13)
   czbtoavif.rs          reference only, not a workspace member
   plan.md
 ```
@@ -123,7 +134,7 @@ xdo/
 Crates to use: `tokio` (rt-multi-thread, process, signal, io-util, sync, time), `rusqlite` (`bundled`), `serde`,
 `serde_json`, `clap` (derive), `zip` (read, raw copy, write), `xxhash-rust` (`xxh3`), `tracing` and
 `tracing-subscriber`, `thiserror`, `anyhow` (binary only), `nix` (`setsid`, `killpg`, `statvfs`), `toml`,
-`tempfile` (tests). xs-rs is an external program, not a dependency: xdo finds it at the configured absolute path.
+`tempfile` (tests). xs-rs is an external program, not a dependency: xdis finds it at the configured absolute path.
 
 ### The Job trait
 
@@ -153,14 +164,14 @@ The core (E6) performs the publication, which is the commit protocol. Jobs never
 ### Staging and scratch layout
 
 ```
-<input-root>/.xdo/runs/<run-id>/            coordinator staging; the scanner always skips .xdo
+<input-root>/.xdis/runs/<run-id>/            coordinator staging; the scanner always skips .xdis
   units/<unit-id>/tasks/<task-idx>/          task input: pages/<n>.<jpg|png> and task.json
   units/<unit-id>/incoming/<task-idx>/       pull destination; its contents are unverified
   units/<unit-id>/done/<task-idx>/           verified task outputs (renamed here from incoming/)
   errors.log
-<book-dir>/.xdo-part-<run-id>-<unit-id>      the packed archive, in the source's own folder so rename is atomic
-~/.cache/xdo/<run-id>/<session-id>/{in,out}  worker scratch (local worker: unused, it reads staging directly)
-~/.local/state/xdo/xdo.db                    the ledger (XDG_STATE_HOME)
+<book-dir>/.xdis-part-<run-id>-<unit-id>      the packed archive, in the source's own folder so rename is atomic
+~/.cache/xdis/<run-id>/<session-id>/{in,out}  worker scratch (local worker: unused, it reads staging directly)
+~/.local/state/xdis/xdis.db                    the ledger (XDG_STATE_HOME)
 ```
 
 Writing the part file in the archive's own folder keeps the rename on one filesystem, even if a subfolder is a
@@ -183,7 +194,7 @@ committing → committed | skipped(empty | no-work | not-smaller) | failed`.
 
 | Coordinator → worker | Worker → coordinator |
 |---|---|
-| `hello {proto, run_id, session_id, scratch_hint}` | `hello_ack {proto, xdo_version, git_rev, slots, scratch_root, fingerprint}` |
+| `hello {proto, run_id, session_id, scratch_hint}` | `hello_ack {proto, xdis_version, git_rev, slots, scratch_root, fingerprint}` |
 | `run_task {task_id, epoch, job, spec, input_dir, output_dir}` | `task_started {task_id, epoch}` |
 | `cancel_task {task_id, epoch}` | `task_progress {task_id, epoch, done, total}` |
 | `release {task_ids}`: delete scratch after a verified pull | `task_done {task_id, epoch, manifest}` |
@@ -211,12 +222,12 @@ The story format is: *As the operator, I want …, so that …*. The acceptance 
   Mac test remote, `brew install libavif imagemagick fd`. On each, `avifenc --help` lists `--qcolor`, `--yuv` and
   `--depth`, and `avifdec --version` and `magick -version` work.
 - **E0.3: xs-rs available.** As the operator, I want one pinned xs-rs build on both hosts.
-  *AC:* depends on XDO-01 (`xs-rs --install apollo` from the pinned build). `xdo doctor` (E10.3) confirms that
+  *AC:* depends on XDO-01 (`xs-rs --install apollo` from the pinned build). `xdis doctor` (E10.3) confirms that
   `xs-rs --version` reports the same commit locally and on apollo, and that a 1-file push and pull with
   `--no-fallback` succeed. The current `~/.local/bin/xs-rs` is a `rs/usb-progress` build; replace it with the pinned
   one.
 - **E0.4: Config file.** As the operator, I want one TOML file that describes the workers.
-  *AC:* `~/.config/xdo/xdo.toml` is parsed and validated, and errors name the field:
+  *AC:* `~/.config/xdis/xdis.toml` is parsed and validated, and errors name the field:
   ```toml
   [coordinator]
   xs_rs_path = "/home/sanjee/.local/bin/xs-rs"  # the pinned build (XDO-01)
@@ -232,7 +243,7 @@ The story format is: *As the operator, I want …, so that …*. The acceptance 
   kind = "ssh"
   host = "192.168.1.115"  # or an ~/.ssh/config alias
   slots = 24            # default: the worker's nproc
-  scratch = "~/.cache/xdo"
+  scratch = "~/.cache/xdis"
   xs_rs_path = "/home/sanjee/.local/bin/xs-rs"  # passed to xs-rs as --rsync-path
   ```
 
@@ -248,17 +259,17 @@ The story format is: *As the operator, I want …, so that …*. The acceptance 
 - **E1.2: Run identity.** As the operator, I want rerunning the same command to resume, not restart.
   *AC:* the run identity is the job kind, the canonical input, the canonical output (or in-place) and a hash of the
   job options (xxh3 over canonical JSON). A matching run resumes. `--fresh` starts a new run and leaves
-  committed units alone. `xdo runs` lists runs with their state and counts.
+  committed units alone. `xdis runs` lists runs with their state and counts.
 - **E1.3: Reconcile on start.** As the operator, I want a crashed or interrupted run to resume cleanly.
   *AC:* on start, every task in `pushing`, `queued`, `running`, `pulling` or `verifying` returns to `staged`.
   `incoming/*` directories are deleted. Every `done/<idx>` directory without a matching ledger row is checked
   against its `manifest.json` (sizes and xxh3). If it matches, it is adopted; otherwise it is deleted. Units in
   `committing` go through E6.3. A test seeds each state and checks the result.
 - **E1.4: Exclusive run lock.** As the operator, I want protection against two runs on one tree.
-  *AC:* xdo takes an `flock` on `<input-root>/.xdo/lock` for the whole run, and a second xdo fails with a clear
+  *AC:* xdis takes an `flock` on `<input-root>/.xdis/lock` for the whole run, and a second xdis fails with a clear
   message. If a `czbtoavif` process whose arguments (resolved against its working directory) overlap the input
   tree is running (`/proc` scan; a process whose arguments cannot be read counts), or a `.czbtoavif-work-*` directory changed in the
-  last 10 minutes, xdo refuses to start unless `--ignore-czbtoavif` is given.
+  last 10 minutes, xdis refuses to start unless `--ignore-czbtoavif` is given.
 
 ### E2: Comics job, `comics-avif`
 
@@ -268,7 +279,7 @@ Port the behavior of `czbtoavif.rs`. Where this section and the reference differ
   their pages, including archives finished by `czbtoavif`.
   *AC:*
   - Walk the input recursively. Units are regular files ending `.cbz` or `.zip` (case-insensitive). Skip
-    directories named `.xdo` and `.czbtoavif-work-*`. Count zero-byte files as `empty`.
+    directories named `.xdis` and `.czbtoavif-work-*`. Count zero-byte files as `empty`.
   - Classify by reading **only the central directory**: if no entry is an eligible image (E2.2), the unit is
     `Done(no-work)`. If the only eligible images are PNGs, also check them for animation (E2.2) before deciding.
   - Cache classifications in `classify_cache` keyed by the raw stat columns, so a resumed scan of an unchanged
@@ -297,7 +308,7 @@ Port the behavior of `czbtoavif.rs`. Where this section and the reference differ
   - Per page, run `avifenc --codec aom --qcolor 85 --qalpha 100 --yuv 444 --depth 10 --speed 6 --jobs 1 IN OUT`.
   - If it fails with stderr containing both `gray ICC profile` and `incompatible`, run
     `magick -limit thread 1 IN -profile <srgb.icc> -define png:color-type=6 <OUT>.srgb.png` and encode that file
-    instead. The sRGB profile comes from `XDO_SRGB_ICC` (accept `CZBTOAVIF_SRGB_ICC` as an alias) or the first
+    instead. The sRGB profile comes from `XDIS_SRGB_ICC` (accept `CZBTOAVIF_SRGB_ICC` as an alias) or the first
     path that exists in czbtoavif's list. If magick or the profile is missing, the task fails with class
     `capability`.
   - Verify with `avifdec --jobs 1 --info OUT`: stdout and stderr combined must contain `Bit Depth: 10` and
@@ -309,7 +320,7 @@ Port the behavior of `czbtoavif.rs`. Where this section and the reference differ
     pages.
 - **E2.5: Pack and verify.** As the operator, I want a correct archive.
   *AC:*
-  - Write `.xdo-part-<run>-<unit>` in the source's folder. Members appear in source order.
+  - Write `.xdis-part-<run>-<unit>` in the source's folder. Members appear in source order.
   - Image members are replaced by their AVIF under the target name, STORED, with the original
     `last_modified` time, comment, unix permissions and external attributes.
   - Directories are kept. Every other member is **raw-copied** with its original compression and CRC. This is a
@@ -337,7 +348,7 @@ Port the behavior of `czbtoavif.rs`. Where this section and the reference differ
 ### E3: Worker
 
 - **E3.1: Worker process.** As the operator, I want one worker binary that behaves the same locally and remotely.
-  *AC:* `xdo worker --stdio` speaks §4's protocol. It reports its fingerprint (E8.1) in `hello_ack`, and runs at
+  *AC:* `xdis worker --stdio` speaks §4's protocol. It reports its fingerprint (E8.1) in `hello_ack`, and runs at
   most `slots` tasks at once. Before accepting tasks it takes an `flock` on `<scratch>/<run-id>/worker.lock`, so
   only one worker per host serves a run. At start it deletes scratch from other sessions of the same run.
 - **E3.2: The worker never outlives its session.** As the operator, I want no orphaned encoders on any host.
@@ -365,7 +376,7 @@ Port the behavior of `czbtoavif.rs`. Where this section and the reference differ
   - Read the JSON lines (`progress`, `file`, `complete`, plus `error` once XDO-02 lands) from **stderr**, where
     xs-rs writes them between its text messages (xsyncv4 `docs/json.md`); keep the other lines for the log.
   - Exit 0 means every listed file arrived. For exit 23 or 24, or an `error` record, check each task in the batch
-    against its manifest, and mark only the incomplete tasks `Failed`. Exit 20 after xdo's own SIGTERM is
+    against its manifest, and mark only the incomplete tasks `Failed`. Exit 20 after xdis's own SIGTERM is
     `Cancelled`. Any other code, or a missing `complete` record, makes every task in the batch `Unknown`.
 - **E4.2: Headless ssh with an owned control master.** As the operator, I want transfers to start fast and never
   prompt.
@@ -474,7 +485,7 @@ version strings can still produce different bytes.
 
 - **E8.1: Worker fingerprint.** As the operator, I want each worker to report everything that affects output.
   *AC:* the fingerprint includes:
-  - xdo's version, git revision and control protocol version.
+  - xdis's version, git revision and control protocol version.
   - OS name and version, and kernel.
   - CPU model.
   - For each required tool: its resolved path, the first line of its version output, and for avifenc the
@@ -493,7 +504,7 @@ version strings can still produce different bytes.
     stored in `runs`.
   - Each session's fingerprint is compared with the baseline field by field:
     - **Blocking** (the worker cannot be used): a different protocol version, or a missing required tool.
-    - **Confirm**: a different tool version, tool path, codec version, xdo git revision, xs-rs commit, profile
+    - **Confirm**: a different tool version, tool path, codec version, xdis git revision, xs-rs commit, profile
       hash, or **calibration output hash**.
     - **Info**: OS, kernel or CPU model alone.
   - Blocking and confirm differences go through E8.3. Info differences are logged only.
@@ -510,9 +521,9 @@ version strings can still produce different bytes.
 - **E8.4: Non-interactive mode.** As the operator, I want unattended runs to be safe.
   *AC:*
   - When stdin is not a TTY, a confirm-class difference excludes the worker and logs the fingerprint ID. If no
-    worker is left, xdo exits with code 3.
+    worker is left, xdis exits with code 3.
   - `--accept-mismatch <fingerprint-id>` (repeatable) and `--exclude-worker <name>` pre-answer the prompt.
-  - `xdo doctor` prints every worker's fingerprint ID and diff, so the operator can copy the ID.
+  - `xdis doctor` prints every worker's fingerprint ID and diff, so the operator can copy the ID.
 - **E8.5: Changes during a run.** As the operator, I want an upgrade in the middle of a run (a `pacman -Syu` on
   apollo) noticed.
   *AC:*
@@ -535,7 +546,7 @@ version strings can still produce different bytes.
 
 - **E9.1: Command template job.** As the operator, I want to run any one-file-in, one-file-out tool across
   both machines.
-  *AC:* `xdo run command --job job.toml INPUT --output DIR` (or `--in-place`). The job file:
+  *AC:* `xdis run command --job job.toml INPUT --output DIR` (or `--in-place`). The job file:
   ```toml
   kind = "command"
   match = ["*.mkv", "*.mp4"]                # globs, case-insensitive
@@ -591,7 +602,7 @@ Stories:
   - Every other argument goes, in order, to `fd --print0 --color never …`, run on the coordinator in the current
     directory.
   - Without `-x` or `-X`, xd simply runs fd (`xd -e mkv` equals `fd -e mkv`).
-  - xd uses the `fd` binary configured in `xdo.toml`, so search results are identical.
+  - xd uses the `fd` binary configured in `xdis.toml`, so search results are identical.
 - **E13.2: Placeholders exactly like fd.** *AC:*
   - xd does the substitution itself, on the coordinator, using fd's rules above.
   - Each command is a plain argv; there is no shell, as with fd.
@@ -669,50 +680,50 @@ Stories:
   When stdout is not a TTY, print a summary line every 10 s. The display never blocks the scheduler, because it
   reads a snapshot.
 - **E10.2: Logs.** *AC:* `errors.log` per run, with the unit, page and message. A `tracing` log goes to
-  `~/.local/state/xdo/logs/<run>.log` at `info` (`-v` gives `debug`). Worker stderr is forwarded with a
+  `~/.local/state/xdis/logs/<run>.log` at `info` (`-v` gives `debug`). Worker stderr is forwarded with a
   `[apollo]` prefix.
 - **E10.3: Commands.** *AC:*
-  - `xdo run …`: starts or resumes a run.
-  - `xdo status [RUN]`: a snapshot from the ledger. It works while a run is active (read-only DB connection).
-  - `xdo runs`: lists runs.
-  - `xdo doctor [--worker NAME]`: tools, versions, fingerprints, diffs against the baseline, `xs-rs --version`
+  - `xdis run …`: starts or resumes a run.
+  - `xdis status [RUN]`: a snapshot from the ledger. It works while a run is active (read-only DB connection).
+  - `xdis runs`: lists runs.
+  - `xdis doctor [--worker NAME]`: tools, versions, fingerprints, diffs against the baseline, `xs-rs --version`
     on each host, and a 1-file push and pull.
-  - `xdo clean RUN`: removes staging and scratch for a finished or abandoned run, after confirmation.
+  - `xdis clean RUN`: removes staging and scratch for a finished or abandoned run, after confirmation.
 
 ### E11: Deploying the worker binary
 
-- **E11.1: Self-deploy.** As the operator, I want apollo to always run exactly the coordinator's xdo build.
+- **E11.1: Self-deploy.** As the operator, I want apollo to always run exactly the coordinator's xdis build.
   *AC:*
-  - At session start the coordinator checks `<scratch>/bin/xdo-<git-rev>` on the worker. If it is missing, the
+  - At session start the coordinator checks `<scratch>/bin/xdis-<git-rev>` on the worker. If it is missing, the
     coordinator pushes its own executable there with xs-rs, marks it executable, and runs it.
   - Linux workers get a `x86_64-unknown-linux-musl` build, so glibc differences cannot break it. Document the
     build command.
   - macOS workers (the Mac test remote) need an `aarch64-apple-darwin` build, and cross-compiling that from Linux
     needs Apple's SDK. So the coordinator pushes the source tree at its own git revision to the Mac, runs
-    `cargo build --release` there (cargo is installed), and caches the result as `xdo-<git-rev>`.
-  - An xdo version mismatch therefore cannot happen by accident. E8 still checks it.
-  - *As built* (`crates/xdo/src/remote.rs`): the binary is `xdo-<version>-<first 12 hex of the executable's
-    xxh3-128>`; a source build is `xdo-<version>-src<first 12 hex of the source tree's hash>`, built with the
+    `cargo build --release` there (cargo is installed), and caches the result as `xdis-<git-rev>`.
+  - An xdis version mismatch therefore cannot happen by accident. E8 still checks it.
+  - *As built* (`crates/xdis/src/remote.rs`): the binary is `xdis-<version>-<first 12 hex of the executable's
+    xxh3-128>`; a source build is `xdis-<version>-src<first 12 hex of the source tree's hash>`, built with the
     worker's `~/.cargo/bin/cargo` (or `cargo`) into a shared `<scratch>/src/target`. The source tree is
-    `$XDO_SOURCE_DIR`, or the tree this build came from if it still exists. `XDO_DEPLOY=source` forces a source
+    `$XDIS_SOURCE_DIR`, or the tree this build came from if it still exists. `XDIS_DEPLOY=source` forces a source
     build. Build the coordinator with `cargo build --release --target x86_64-unknown-linux-musl`, so the copy
     it pushes to apollo is static.
-  - The binary name collides with the Arch `xdo` package (an X11 window tool). Run it from the explicit path,
+  - The binary name collides with the Arch `xdis` package (an X11 window tool). Run it from the explicit path,
     never through `PATH`.
 
 ### E12: Test harness and acceptance
 
-- **E12.1: Fake tools.** *AC:* setting `XDO_TOOL_avifenc` (and likewise for each tool) to a path substitutes a
+- **E12.1: Fake tools.** *AC:* setting `XDIS_TOOL_avifenc` (and likewise for each tool) to a path substitutes a
   stub. Stubs sleep, fail, crash, hang or emit gray-ICC errors as directed by the input filename. Tests use these
   stubs, never the real encoder, except in E12.3.
 - **E12.2: Two-host simulation.** *AC:* integration tests use an SSH worker at `localhost` with a separate scratch
   root, so the full xs-rs path is exercised in CI (sshd plus the pinned xs-rs required). Manual two-host runs use
-  the Mac test remote (`mac` in `docs/xdo.example.toml`). Fault injection covers:
+  the Mac test remote (`mac` in `docs/xdis.example.toml`). Fault injection covers:
   killing the worker, killing ssh, killing xs-rs mid-push and mid-pull, filling the disk (a small tmpfs), corrupting a
   pulled file, changing the source mid-run, and changing the fingerprint mid-run.
 - **E12.3: Real acceptance (manual, before the full library).** *AC:*
   - Copy 50 unconverted Dekai archives, including the largest available, to a scratch dataset. Run
-    `xdo run comics-avif --in-place` with both workers.
+    `xdis run comics-avif --in-place` with both workers.
   - Every archive verifies, and its member names and order match the source with the E2.2 renames.
   - Both machines show utilization at or above 90% while open units have pending tasks.
   - Then: Ctrl-C once (drain), resume, Ctrl-C twice (abort), resume, unplug apollo's cable for 60 s, resume.
@@ -728,10 +739,10 @@ waits on the installs in `docs/hosts.md` and a pinned xs-rs (XDO-01), and the pa
 second host (listed in the step 5 notes). `scripts/check.sh` passes.
 
 Step 2 notes, for whoever continues:
-- `xdo run comics-avif` converts on this machine: `crates/xdo/src/comics.rs` (driver), `crates/xdo-zip` (plan,
-  extract, pack, verify), `crates/xdo-jobs` (`comics::execute_chunk`, cancellable process groups), and the
+- `xdis run comics-avif` converts on this machine: `crates/xdis/src/comics.rs` (driver), `crates/xdis-zip` (plan,
+  extract, pack, verify), `crates/xdis-jobs` (`comics::execute_chunk`, cancellable process groups), and the
   ledger's `units.rs` (settle, reset, requeue, classify cache). E1.4 (run lock, czbtoavif guard) is in
-  `crates/xdo/src/guard.rs`.
+  `crates/xdis/src/guard.rs`.
 - Checked against czbtoavif on a copy of a 52-page Dekai book: all 52 AVIF members are byte-identical, with the
   same names, timestamps, attributes and archive comment.
 - A run whose units all commit or skip is `completed`, and its staging is removed; the same command later starts
@@ -743,8 +754,8 @@ Step 2 notes, for whoever continues:
   raw copy would drop members.
 
 Step 3 notes:
-- Encoding runs in `xdo worker --stdio` (`crates/xdo/src/worker.rs`), started by the coordinator in its own
-  process group (`session.rs`). Protocol types are in `crates/xdo-proto`; `crates/xdo-transport` has the
+- Encoding runs in `xdis worker --stdio` (`crates/xdis/src/worker.rs`), started by the coordinator in its own
+  process group (`session.rs`). Protocol types are in `crates/xdis-proto`; `crates/xdis-transport` has the
   `Transport` trait and `LocalTransport`. Leases carry the session id; late messages with an old epoch are
   ignored; a session that goes quiet for 15 s or closes its channel is ended and its tasks requeued uncounted;
   a lost local worker is restarted with backoff, and five sessions in a row that finish nothing stop the run.
@@ -760,14 +771,14 @@ Step 4 notes:
 - Publishing goes through a `commit_intents` row (`CommitIntent` in the ledger), written in the same transaction
   that moves the unit to `committing`; settling a unit deletes it. On start, every intent is resolved before
   anything else (E6.3), in `Driver::recover_commit`.
-- `XDO_TEST_CRASH_AFTER_COMMIT_STEP=N` aborts right after step N of E6.1; `a_crash_at_any_commit_step_is_recovered`
+- `XDIS_TEST_CRASH_AFTER_COMMIT_STEP=N` aborts right after step N of E6.1; `a_crash_at_any_commit_step_is_recovered`
   covers all six steps, in place and with `--output`.
 - E1.3: leased tasks return to `staged` and `incoming/` is cleared on start (step 2); done chunks are checked
   against their manifests when their unit is reopened, and damaged ones are encoded again; done chunks the
   ledger does not know are adopted when their task comes up; staging of settled units is removed.
 
 Step 5 notes:
-- ssh workers come from `xdo.toml`; `--worker NAME` (repeatable) picks some. A worker is reached, given xdo
+- ssh workers come from `xdis.toml`; `--worker NAME` (repeatable) picks some. A worker is reached, given xdis
   (E11.1) and started on its own thread (`connect_remote` in `comics.rs`), so an unreachable host never holds up
   the run. It is retried every 5 s, doubling to 60 s, for as long as the run lasts (E5.4); the local worker keeps
   the five-failures limit.
@@ -777,12 +788,12 @@ Step 5 notes:
   per worker; each runs on its own thread and reports as an event. An `Unknown` transfer is only trusted if the
   check passes. `release` follows every pull and every failure, and a draining remote worker waits for its
   releases before it exits, because exiting deletes its scratch.
-- `XDO_SSH` replaces the ssh client. The end-to-end tests in `crates/xdo/tests/comics.rs` (section "ssh
+- `XDIS_SSH` replaces the ssh client. The end-to-end tests in `crates/xdis/tests/comics.rs` (section "ssh
   workers") use a stand-in that runs the "remote" side here, with the real xs-rs; they cover the deploy, a
   remote-only run, both workers together, an unreachable host, a worker killed mid-run (reconnected), and Ctrl-C
-  once and twice. They skip without `~/.local/bin/xs-rs` (or `XDO_TEST_XS_RS`).
-- xs-rs writes its JSON records on stderr; `~/.local/bin/xs-rs` is still `xs-rs-xdo-1` (f8759509), from before
-  the XDO-02 commit, so pushes have no `file` records and failures no `error` records. xdo needs neither.
+  once and twice. They skip without `~/.local/bin/xs-rs` (or `XDIS_TEST_XS_RS`).
+- xs-rs writes its JSON records on stderr; `~/.local/bin/xs-rs` is still `xs-rs-xdis-1` (f8759509), from before
+  the XDO-02 commit, so pushes have no `file` records and failures no `error` records. xdis needs neither.
 - Not done, needing a reachable second host: E3.2's test with real ssh, E4.3's utilization measurement, E5.4's
   link-drop test with real ssh, the macOS source build (written, never run), and E12.2's fault injection beyond
   killing the worker. The unknown-host-key test (E4.2) uses this machine's sshd and passes in well under 1 s.
@@ -790,57 +801,57 @@ Step 5 notes:
   tests fail with "ledger database error: disk I/O error". Run `TMPDIR=$PWD/target/tmp scripts/check.sh` then.
 
 Step 6 notes:
-- The fingerprint is `crates/xdo/src/fingerprint.rs`: flat `name → value` fields, and the ID is the first 16 hex
-  digits of the xxh3-128 of their canonical JSON. The git revision comes from `crates/xdo/build.rs`
-  (`XDO_GIT_REV` overrides it; the source deploy passes the coordinator's). Calibration
-  (`xdo_jobs::comics::calibrate`) encodes the three images in `crates/xdo-jobs/calibration/` in well under a
+- The fingerprint is `crates/xdis/src/fingerprint.rs`: flat `name → value` fields, and the ID is the first 16 hex
+  digits of the xxh3-128 of their canonical JSON. The git revision comes from `crates/xdis/build.rs`
+  (`XDIS_GIT_REV` overrides it; the source deploy passes the coordinator's). Calibration
+  (`xdis_jobs::comics::calibrate`) encodes the three images in `crates/xdis-jobs/calibration/` in well under a
   second; the gray-ICC JPEG fails in avifenc and takes the magick fallback.
-- Workers send the fingerprint with `hello_ack`. They recheck the cheap part every `XDO_FINGERPRINT_INTERVAL`
+- Workers send the fingerprint with `hello_ack`. They recheck the cheap part every `XDIS_FINGERPRINT_INTERVAL`
   seconds (default 600) and send `fingerprint_changed` when it moves; a reconnect is a new `hello_ack`.
-- The coordinator side is `crates/xdo/src/comics/mismatch.rs`. The baseline is the first fingerprint of the run
+- The coordinator side is `crates/xdis/src/comics/mismatch.rs`. The baseline is the first fingerprint of the run
   (`runs.baseline_fingerprint`); decisions go in `approvals` (accept, exclude, baseline). Schema v2 adds
   `runs.mixed_chunks` for the E8.6 answer.
 - Blocking differences exclude the worker without asking. Without a terminal, confirm differences exclude it and
-  print the `--accept-mismatch` ID; with no worker left, xdo exits 3. `XDO_TEST_ASSUME_TTY=1` makes the tests
+  print the `--accept-mismatch` ID; with no worker left, xdis exits 3. `XDIS_TEST_ASSUME_TTY=1` makes the tests
   interactive. Lines typed before a question is open are kept for the next one, as at a terminal.
 - E8.5: results from a worker whose fingerprint is not approved are held in memory (the task stays leased), then
   accepted on `a`/`b` or requeued on `e` or if the worker is lost; nothing is held in the ledger across a crash.
 - E8.6 asks before packing an archive whose chunks differ in calibration output; `r` encodes the chunks that
   differ from the baseline again, only on baseline-like workers. Without a terminal, mixed archives are kept.
-- `xdo doctor` (E8.4) is left for step 7, with the other commands of E10.
-- The end-to-end tests are in `crates/xdo/tests/comics.rs` ("Mismatch detection"); the fake avifenc reads
-  `XDO_FAKE_VERSION`, `XDO_FAKE_VERSION_FILE` and `XDO_FAKE_PREFIX`.
+- `xdis doctor` (E8.4) is left for step 7, with the other commands of E10.
+- The end-to-end tests are in `crates/xdis/tests/comics.rs` ("Mismatch detection"); the fake avifenc reads
+  `XDIS_FAKE_VERSION`, `XDIS_FAKE_VERSION_FILE` and `XDIS_FAKE_PREFIX`.
 
 Step 7 notes:
-- The display is `crates/xdo/src/display.rs`. Every line the coordinator prints goes through `Display`, which
+- The display is `crates/xdis/src/display.rs`. Every line the coordinator prints goes through `Display`, which
   erases the live block, writes the line, and lets the main loop redraw the block from a `Snapshot` at most
   every 200 ms. The block stays away while a prompt waits for its answer. The width comes from `COLUMNS`
-  (default 100): reading the terminal size needs an ioctl, and unsafe code is forbidden. `XDO_DISPLAY=live` or
-  `lines` overrides the terminal check, and `XDO_STATUS_INTERVAL` sets the summary-line interval (default 10 s).
+  (default 100): reading the terminal size needs an ioctl, and unsafe code is forbidden. `XDIS_DISPLAY=live` or
+  `lines` overrides the terminal check, and `XDIS_STATUS_INTERVAL` sets the summary-line interval (default 10 s).
   The run state shows Running or Draining; an abort is immediate, so it has no row of its own.
 - Unit rows count tasks (chunks), not pages: the coordinator learns that a chunk finished, not each page.
-- The run log is `<state dir>/logs/<run>.log` (beside `xdo.db`): every displayed line with a UTC timestamp, a
-  header with xdo's version and git revision, and with `-v` a line per lease and per task result. It is written
+- The run log is `<state dir>/logs/<run>.log` (beside `xdis.db`): every displayed line with a UTC timestamp, a
+  header with xdis's version and git revision, and with `-v` a line per lease and per task result. It is written
   directly rather than with `tracing`, which would have added a dependency for the same file. Worker stderr comes
   back as a session event and is shown with a `[name]` prefix.
-- `xdo status [RUN]` reads the ledger read-only. It reports "running now" when the tree's run lock is held,
+- `xdis status [RUN]` reads the ledger read-only. It reports "running now" when the tree's run lock is held,
   units and tasks by state, bytes converted, each worker's sessions, done tasks and fingerprint decision, and the
   failed archives.
-- `xdo doctor [--worker NAME]` (`crates/xdo/src/doctor.rs`) starts a session on every worker, deploying to ssh
+- `xdis doctor [--worker NAME]` (`crates/xdis/src/doctor.rs`) starts a session on every worker, deploying to ssh
   workers as a run does, and prints each fingerprint. It compares them with the first worker that answered, and
   sends 64 KiB to each ssh worker and back through xs-rs. It exits 1 if a worker cannot be reached or used, or
   if a probe fails.
-- `xdo clean RUN` asks first (`--yes` skips the question, and is required without a terminal). It refuses while
-  the run lock is held, and an active run needs `--abandon`. It removes `<root>/.xdo/runs/RUN` and
+- `xdis clean RUN` asks first (`--yes` skips the question, and is required without a terminal). It refuses while
+  the run lock is held, and an active run needs `--abandon`. It removes `<root>/.xdis/runs/RUN` and
   `<scratch>/RUN` on every ssh worker in the config.
 
 Step 8 notes (E9):
-- `xdo run command --job job.toml INPUT (--output DIR | --in-place)`; `docs/job.example.toml` documents the
-  file (`crates/xdo/src/job.rs` parses it). The run's options record the job file's xxh3, so a changed job
+- `xdis run command --job job.toml INPUT (--output DIR | --in-place)`; `docs/job.example.toml` documents the
+  file (`crates/xdis/src/job.rs` parses it). The run's options record the job file's xxh3, so a changed job
   starts a new run.
-- One driver runs both jobs: `Options.job` is `Job::Comics` or `Job::Exec`, and `crates/xdo/src/comics/task.rs`
+- One driver runs both jobs: `Options.job` is `Job::Comics` or `Job::Exec`, and `crates/xdis/src/comics/task.rs`
   holds what differs (the task spec, its timeout, the output check, which files to pull, staging and packing).
-  The worker side is `crates/xdo-jobs/src/exec.rs`, which `xd` (E13) reuses: it runs an argv with no shell in
+  The worker side is `crates/xdis-jobs/src/exec.rs`, which `xd` (E13) reuses: it runs an argv with no shell in
   the task's input directory, substitutes whole `{input}`/`{output}` arguments, runs `verify`, and writes a
   manifest. It can also collect the new and changed files under its working directory.
 - Staging hard-links the input into `tasks/0/` (copying across filesystems). The link changes the source's
@@ -865,15 +876,15 @@ Step 8 notes (E9):
   - A push whose largest file is 1 GB or more runs xs-rs with `-j8` (xs-rs splits one large file across
     streams).
   - Tested: the protocol fields, the stream count, and a run that waits on a full worker until the test makes
-    room (`XDO_TEST_SCRATCH_SPACE_FILE`). Not tested: the 1 GB slot cap (it needs files that size).
+    room (`XDIS_TEST_SCRATCH_SPACE_FILE`). Not tested: the 1 GB slot cap (it needs files that size).
   - Not done: `--direct`. This xs-rs build has no such option, and whether it helps can only be measured on
     the 1 GbE link to apollo. The 10% reserve and `-j8` should be checked there too.
 - A completed run's inputs are not remembered: rerunning `--in-place` with the same extension converts again,
   as `fd -x` would. With `--output`, or another extension, files whose output exists are skipped.
 
 Step 8 notes (E13, `xd`):
-- `crates/xdo/src/xd.rs` (the `xd` binary is `crates/xdo/src/bin/xd.rs`). It parses its own arguments (E13.1),
-  runs fd with `--print0`, and drives the same run as `xdo run command`, with `Job::Xd`. Workers run the
+- `crates/xdis/src/xd.rs` (the `xd` binary is `crates/xdis/src/bin/xd.rs`). It parses its own arguments (E13.1),
+  runs fd with `--print0`, and drives the same run as `xdis run command`, with `Job::Xd`. Workers run the
   `exec` job. The fd binary is `coordinator.fd_path`, or `fd` on `PATH`.
 - Placeholders follow fd 10.5.2 (`xd::expand`). The table test runs the real fd over 96 names (spaces, a
   newline, leading dashes, dotfiles, `a.tar.gz`, `..y`, `x.`, braces) in six directories, with an implicit root,
@@ -897,8 +908,8 @@ Step 8 notes (E13, `xd`):
   - xd prints a failure line on stderr only when the command could not say why itself (staging, a lost
     worker, a timeout), so failing commands print exactly what they print under fd.
   - Publishing does not write E6 commit intents. A crash between pulling and publishing leaves the result in
-    `.xdo` staging, and the rerun runs that command again.
-  - Results under `./.xdo` (the run's staging, in the current directory) are never passed to commands.
+    `.xdis` staging, and the rerun runs that command again.
+  - Results under `./.xdis` (the run's staging, in the current directory) are never passed to commands.
   - E13.8's argv[0] fingerprint is the E9 tool fingerprint (`--tool`): the resolved path and the first line of
     `--version` or `-version`. A program missing on a worker blocks. A template whose argv[0] contains a
     placeholder has no program fingerprint.
@@ -926,7 +937,7 @@ Step 9 notes (2026-12-08, rehearsal of E12.3):
   (it fixed the gray-ICC calibration).
 - Byte identity is settled. The operator chose to match: apollo now runs this machine's CachyOS libavif
   build, and all four calibration images agree (`docs/hosts.md`).
-- The 50-archive run (`/mnt/raid6/xdo-accept`, block-cloned copies; Detective Conan, 23.8 GB and 24,391
+- The 50-archive run (`/mnt/raid6/xdis-accept`, block-cloned copies; Detective Conan, 23.8 GB and 24,391
   pages, plus 49 random archives from M to Z, 4.4 GB) was tried three times. It could not finish while
   `tank` was saturated:
   - a scrub since 2026-12-07 08:53 (52%, ~27 h left);
@@ -934,7 +945,7 @@ Step 9 notes (2026-12-08, rehearsal of E12.3):
   - another session's benchmark, whose `sync` blocked for 36 minutes;
   - a `du` stuck for 23 h.
   ZFS writes ran at about 12 MB/s (one ~75 MB transaction group every 6–7 s). The coordinator's main
-  thread sat in one ZFS call for over 30 minutes, with every thread holding an `.xdo-part` open and none
+  thread sat in one ZFS call for over 30 minutes, with every thread holding an `.xdis-part` open and none
   moving a byte. Not even a third Ctrl-C's exit could complete.
 - Fixed from those attempts:
   - Workers were declared lost when the loop stalled. Liveness now comes from the reader thread
@@ -958,10 +969,10 @@ Step 9 notes (2026-12-08, rehearsal of E12.3):
   - What is left on the loop is one `stat` of the destination per archive at planning, and sizing
     staged inputs, which live in the state directory.
   - Test: `slow_commits_do_not_hold_up_the_run`, where four commits of 3 s each overlap
-    (`XDO_TEST_SLOW_COMMIT`). The E6 crash test still passes.
+    (`XDIS_TEST_SLOW_COMMIT`). The E6 crash test still passes.
 
 Step 10 notes (2026-12-08, the full Dekai run):
-- The user asked for this czbtoavif run to be done with xdo instead, using all 12 cores of apollo and 8
+- The user asked for this czbtoavif run to be done with xdis instead, using all 12 cores of apollo and 8
   cores in total here:
 
   ```
@@ -970,7 +981,7 @@ Step 10 notes (2026-12-08, the full Dekai run):
 
   The user started it before the 50-archive E12.3 run (step 9). That run is still waiting for a quiet
   `tank`, but its rehearsal passed, and both hosts encode the calibration images byte for byte the same.
-- New for this run: `[coordinator] cores = N` and `xdo run --cores N` (`crates/xdo/src/cpus.rs`).
+- New for this run: `[coordinator] cores = N` and `xdis run --cores N` (`crates/xdis/src/cpus.rs`).
   - Before it starts anything, the coordinator pins itself to N physical cores (both SMT threads of
     each). The local worker, the encoders, packing, verification and xs-rs inherit that.
   - Cores that share an L3 cache are taken together, starting from the last group. On the 7950X,
@@ -979,13 +990,13 @@ Step 10 notes (2026-12-08, the full Dekai run):
   - `xd` honours the setting too.
   - Tests: unit tests for the choice, and `cores_keep_the_encoders_on_that_many_cores`, which reads
     each encoder's `Cpus_allowed_list`.
-- How czbtoavif's options map to xdo:
+- How czbtoavif's options map to xdis:
   - `--comics 4` became `--open-units 4`: at most 4 archives planned and staged at once. The user
-    raised it to 16 (xdo's default) once 4 turned out to leave apollo idle (see "Apollo's idle
+    raised it to 16 (xdis's default) once 4 turned out to leave apollo idle (see "Apollo's idle
     gaps" below).
   - `--jobs 4` (pages encoded at once) is replaced by what the user asked for: on apollo, the slots it
     reports (24, all 12 cores); here, the 14 automatic slots inside the 8 pinned cores.
-- The config is `~/.config/xdo/xdo.toml`:
+- The config is `~/.config/xdis/xdis.toml`:
 
   ```toml
   [coordinator]
@@ -1001,21 +1012,21 @@ Step 10 notes (2026-12-08, the full Dekai run):
   kind = "ssh"
   host = "apollo"
   ```
-- The command runs in the Terminal panel's "xdo Dekai" tab, from `~/Projects/xdo`:
+- The command runs in the Terminal panel's "xdis Dekai" tab, from `~/Projects/xdis`:
 
   ```
-  target/release/xdo run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
+  target/release/xdis run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
       --open-units 16 --accept-mismatch 093a90962b5886f2 --accept-mismatch 8a732d20e985c86c
   ```
 
-  - `xdo doctor` shows apollo's fingerprint differing only in version strings (dav1d, aom and
+  - `xdis doctor` shows apollo's fingerprint differing only in version strings (dav1d, aom and
     ImageMagick patch levels). All four calibration images are identical.
-  - The ID includes `xdo.git`. After a rebuild, run `xdo doctor` again for the new IDs. The run keeps
+  - The ID includes `xdis.git`. After a rebuild, run `xdis doctor` again for the new IDs. The run keeps
     its first baseline, so this machine's own worker needs accepting as well as apollo.
   - Only one session should start or stop the run. Two sessions restarted it independently on
     2026-12-08 with different settings.
   - Resume with the same command. The first Ctrl-C drains, and a second aborts.
-  - The ledger is `~/.local/state/xdo/xdo.db`, on the `zpcachyos` pool, not `tank`.
+  - The ledger is `~/.local/state/xdis/xdis.db`, on the `zpcachyos` pool, not `tank`.
   - Don't `pacman -Syu` apollo during the run: it would revert the CachyOS libavif (`docs/hosts.md`),
     and the fingerprint check would then stop apollo mid-run (E8.5).
 - When it started, `tank` was still busy with its scrub (58%, about 23 h left) and another session's
@@ -1035,8 +1046,8 @@ Step 10 notes (2026-12-08, the full Dekai run):
     800-1,000 pages a minute in total, with `tank` still scrubbing.
   - The failures so far are bad pages in the source archives, so the originals are kept, as
     czbtoavif would keep them. Examples: a PNG with a broken signature, a GIF named `.jpg`, and a PNG
-    whose `iCCP` comes before `IHDR`. `xdo status` lists them, and
-    `.xdo/runs/<run>/errors.log` has the encoder's own message.
+    whose `iCCP` comes before `IHDR`. `xdis status` lists them, and
+    `.xdis/runs/<run>/errors.log` has the encoder's own message.
   - One failure is in verification: `avifdec` says "BMFF parsing failed" for ARK's
     `c001 [SecretScans]/006.jpg`. That page is 720x40229. avifenc encodes it, but libavif refuses to
     decode anything taller than 32,768 by default ("dimensions are too large"). czbtoavif has the
@@ -1050,23 +1061,23 @@ Step 10 notes (2026-12-08, the full Dekai run):
   - The earlier czbtoavif runs got through roughly the B's. B archives are already AVIF, and
     everything sampled from D on is still original.
   - What is left before that point is mostly what czbtoavif failed on too. czbtoavif fails a book
-    when any page fails and keeps the original, and xdo keeps the same rule. The pages it fails on
+    when any page fails and keeps the original, and xdis keeps the same rule. The pages it fails on
     include CMYK JPEGs ("Unsupported color conversion request"), GIF or other files named `.jpg`,
     and corrupt PNGs.
   - Real conversions start past that point.
 - The live view (requested 2026-12-08: "a detailed progress view that shows btop like statistics for
   both machines", styled after xs-rs):
-  - Workers send `FromWorker::Host` every `STATS_SECS` (1 s), from `crates/xdo/src/host.rs`. A
+  - Workers send `FromWorker::Host` every `STATS_SECS` (1 s), from `crates/xdis/src/host.rs`. A
     sample has per-CPU use, clock, temperature (k10temp, coretemp or a thermal zone), load, memory
     and swap, network rates (virtual interfaces left out) and disk rates (whole disks only, not
-    partitions, md or dm). It also has uptime and the CPUs xdo may use. A machine without `/proc`
+    partitions, md or dm). It also has uptime and the CPUs xdis may use. A machine without `/proc`
     sends none.
-  - `crates/xdo/src/view.rs` draws the run: state, elapsed time, and an estimate of what is left
+  - `crates/xdis/src/view.rs` draws the run: state, elapsed time, and an estimate of what is left
     from the last 10 minutes of settled archives, shown after 2 minutes. Then the progress bar and
     the bytes converted.
   - Then a panel per machine: CPU model, threads and uptime; a sparkline of CPU use over the last
     240 samples; average use, clock, temperature and load; a meter per CPU, numbered down the
-    columns like btop, with xdo's own CPUs in green; memory and swap; network and disk; and xdo's
+    columns like btop, with xdis's own CPUs in green; memory and swap; network and disk; and xdis's
     slots, pages a minute and transfers. Then the open archives.
   - The look is xs-rs's (`rs/xs-rs/src/progress.rs` on the xs-rs branches):
     - rich-style `━` bars with half cells, EVA-01 green when full. The red is crimson (220,20,60)
@@ -1091,7 +1102,7 @@ Step 10 notes (2026-12-08, the full Dekai run):
   - Memory adds the page cache and the ZFS ARC. Network adds the busiest interface and its link
     speed; disks add the busiest disk's busy time (`io_ticks`) and how many there are.
 - Full screen with ratatui, on black (asked 2026-12-08: "can you make it look like a TUI application
-  with ratatui with a full black background"), in `crates/xdo/src/tui.rs`:
+  with ratatui with a full black background"), in `crates/xdis/src/tui.rs`:
   - On a terminal the coordinator draws in the alternate screen, every cell on black, with rounded
     crimson boxes: the run; one box per machine, side by side from 192 columns; the open
     archives; and the log. Only changed cells are sent, in one synchronized update.
@@ -1102,13 +1113,13 @@ Step 10 notes (2026-12-08, the full Dekai run):
   - On the way out the last 40 lines are replayed into the scrollback; the run log has them all.
     A Ctrl-C exit and a panic restore the terminal.
   - When the screen is short, the per-CPU grid goes first, then each machine becomes one line.
-  - `XDO_DISPLAY=live` keeps the inline view, and so does `xd`, whose commands' output must stay
+  - `XDIS_DISPLAY=live` keeps the inline view, and so does `xd`, whose commands' output must stay
     on screen.
   - ratatui 0.30 is used without its default features, crossterm only.
 - Apollo's idle gaps (asked 2026-12-08: "sometimes the 12core machine goes idle, this is not a
   network thing is it?"): not the network. Sampled every 3 s for 4 minutes, the 10G link never went
   above 16 MiB/s, and when apollo went idle, so did this machine's encoders.
-  - One bad page fails a whole archive (czbtoavif's rule). xdo then cancels every task of that
+  - One bad page fails a whole archive (czbtoavif's rule). xdis then cancels every task of that
     archive still in flight. For "Ah! My Goddess" that was page 3,951, after 406 tasks, and the 38
     tasks running on both machines were all its own.
   - With `--open-units 4`, the next archives then had to be planned (read and extracted on the
@@ -1124,11 +1135,11 @@ Step 10 notes (2026-12-08, the full Dekai run):
     changed (repaired) file is encoded again.
   - Ledger V3 adds `failures`, shared by all runs: job, path, size, mtime, error, run, and the xxh3-128
     of the whole file. The hash is read on a thread after the archive fails, two at a time. Failures
-    recorded without one (by an older xdo, or a run that stopped first) are hashed at the next start.
+    recorded without one (by an older xdis, or a run that stopped first) are hashed at the next start.
     The migration carries failed units over.
   - Every run, new or resumed, leaves the files in the record alone ("failed before (not
     retried)"). It says how many at the start, and forgets a file once it converts.
-  - `xdo failures` lists them (`--tsv` for scripts: job, xxh3, size, mtime_ns, failed_at, run, path,
+  - `xdis failures` lists them (`--tsv` for scripts: job, xxh3, size, mtime_ns, failed_at, run, path,
     error). `--retry-failures` encodes them again.
   - A run with failures stays active, and keeps its `errors.log`. The exit code is 1 only when this
     invocation had new failures. `xd` is not affected: like fd, it runs every command each time.
@@ -1136,16 +1147,16 @@ Step 10 notes (2026-12-08, the full Dekai run):
     `--retry-failures`, the record and its hash), `a_changed_file_is_no_longer_a_known_failure`,
     and ledger tests for the record and the V3 upgrade.
   - The roughly 60 failures the restart had reset were put back by hand, from the run's
-    `errors.log`: 51 archives, after a backup to `~/.local/state/xdo/xdo-before-restore-20261208.db`.
+    `errors.log`: 51 archives, after a backup to `~/.local/state/xdis/xdis-before-restore-20261208.db`.
     The next start reported "51 files failed before and are left alone", and the record then held
     95, all hashed.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.
-   - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
-   - `crates/xdo-ledger` (schema v1, typed states, leases, run identity, and a SIGKILL crash test).
-   - `xdo run comics-avif`, which records or resumes a run but converts nothing yet.
-   - `xdo runs`.
+   - `crates/xdis/src/config.rs` and `docs/xdis.example.toml`.
+   - `crates/xdis-ledger` (schema v1, typed states, leases, run identity, and a SIGKILL crash test).
+   - `xdis run comics-avif`, which records or resumes a run but converts nothing yet.
+   - `xdis runs`.
 2. *Done.* **E2.1–E2.3** and **E2.5–E2.6** with local execution only (`execute` called in process). This replaces
    czbtoavif on one host and proves the ZIP port against the reference.
 3. *Done.* **E3 plus E4.1 (LocalTransport) plus E5**: a real local worker process with leases. **E7** goes in now, not
@@ -1153,12 +1164,12 @@ Step 10 notes (2026-12-08, the full Dekai run):
 4. *Done.* **E6** (commit intents) and **E1.3** (reconcile), with fault injection.
 5. *Done, except what needs a second host.* **E4.2–E4.4** (XsRsTransport), after XDO-01 and XDO-02 land in
    xsyncv4, then **E11** (self-deploy) and **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
-6. *Done (`xdo doctor` came with step 7).* **E8**: mismatch detection and prompts.
-7. *Done.* **E10**: the display and the remaining commands, including `xdo doctor` from E8.4.
+6. *Done (`xdis doctor` came with step 7).* **E8**: mismatch detection and prompts.
+7. *Done.* **E10**: the display and the remaining commands, including `xdis doctor` from E8.4.
 8. *Done, except `--direct` (E9.2).* **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
 9. **E12.3**: real acceptance, then the full Dekai run. The runbook is `docs/acceptance.md`. *Rehearsed,
    not yet passed* (see the step 9 notes).
-10. **The full Dekai run with xdo**, in place of `czbtoavif --in-place … --jobs 4 --comics 4`, with all of
+10. **The full Dekai run with xdis**, in place of `czbtoavif --in-place … --jobs 4 --comics 4`, with all of
     apollo and 8 cores here. *Started 2026-12-08* (see the step 10 notes).
 
 Do not start the full-library run until E7.3, E6.3 and E12.3 pass.
@@ -1231,9 +1242,9 @@ Not designed yet. Questions to settle with the owner:
 - **Fairness:** priorities, weights, or strict FIFO between jobs? Can a short ffmpeg job preempt the comics run?
 - **Capacity:** per-job slot limits (for example, ffmpeg 1 slot = 8 threads versus avifenc 1 slot = 1 thread),
   which means slots need a weight.
-- **Persistence:** a queue file or table of pending runs; `xdo queue add | ls | rm | reorder`.
+- **Persistence:** a queue file or table of pending runs; `xdis queue add | ls | rm | reorder`.
 - **Ctrl-C:** does one Ctrl-C drain everything, or only the foreground job? Is there a daemon mode with
-  `xdo ctl drain`?
+  `xdis ctl drain`?
 - **Mismatch prompts:** if two jobs need different tool sets, do the baselines become per job?
 
 The v1 schema already keys everything by `run_id`, so these questions can be answered without a migration that

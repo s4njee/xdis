@@ -1,7 +1,7 @@
 # Hosts
 
-What each machine needs before xdo can use it (plan.md E0.2 and E0.3). Once a worker is in the config,
-`xdo doctor` checks it: it connects, compares fingerprints against the first worker, and round-trips 64 KiB
+What each machine needs before xdis can use it (plan.md E0.2 and E0.3). Once a worker is in the config,
+`xdis doctor` checks it: it connects, compares fingerprints against the first worker, and round-trips 64 KiB
 over xs-rs. The manual checks below come first, for a worker that is not set up yet.
 
 ## Coordinator: this box
@@ -74,6 +74,6 @@ So apollo now runs this box's package, `libavif-1.4.2-1.1-x86_64_v4` (AVX-512, w
 CachyOS signature was checked here with `pacman-key --verify`. It was copied over and installed on apollo
 with `pacman -U --arch x86_64_v4`, which needs no CachyOS key there (`LocalFileSigLevel = Optional`). Every
 library it links is present on apollo. A `pacman -Syu` on apollo replaces it with Arch's build: install it
-again afterwards, or expect `xdo doctor` to report apollo as not byte-identical.
+again afterwards, or expect `xdis doctor` to report apollo as not byte-identical.
 
 Use the same checks as for the Mac, with `apollo` as the host.

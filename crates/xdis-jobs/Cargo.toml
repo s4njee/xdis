@@ -1,0 +1,21 @@
+[package]
+name = "xdis-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nix = { version = "0.32", features = ["signal", "process"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+xdis-zip = { version = "0.1.0", path = "../xdis-zip" }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = "1.0.157"
+tempfile = "3.27.0"

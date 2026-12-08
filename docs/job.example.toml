@@ -1,4 +1,4 @@
-# A job for `xdo run command --job job.toml INPUT (--output DIR | --in-place)` (plan.md E9.1).
+# A job for `xdis run command --job job.toml INPUT (--output DIR | --in-place)` (plan.md E9.1).
 # Each matching file is one task: it is copied to a worker (or linked, on this machine), the command
 # runs there with no shell, `verify` checks the result, and the output comes back and is published
 # without overwriting anything (or, --in-place with the same extension, replaces the input).

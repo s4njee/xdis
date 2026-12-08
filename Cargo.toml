@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/xdo-proto",
-    "crates/xdo-ledger",
-    "crates/xdo-jobs",
-    "crates/xdo-zip",
-    "crates/xdo-transport",
-    "crates/xdo",
+    "crates/xdis-proto",
+    "crates/xdis-ledger",
+    "crates/xdis-jobs",
+    "crates/xdis-zip",
+    "crates/xdis-transport",
+    "crates/xdis",
 ]
 
 [workspace.package]

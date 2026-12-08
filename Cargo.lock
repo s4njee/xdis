@@ -1420,7 +1420,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
-name = "xdo"
+name = "xdis"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1434,17 +1434,17 @@ dependencies = [
  "terminal_size",
  "thiserror",
  "toml",
- "xdo-jobs",
- "xdo-ledger",
- "xdo-proto",
- "xdo-transport",
- "xdo-zip",
+ "xdis-jobs",
+ "xdis-ledger",
+ "xdis-proto",
+ "xdis-transport",
+ "xdis-zip",
  "xxhash-rust",
  "zip",
 ]
 
 [[package]]
-name = "xdo-jobs"
+name = "xdis-jobs"
 version = "0.1.0"
 dependencies = [
  "nix",
@@ -1452,12 +1452,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "xdo-zip",
+ "xdis-zip",
  "xxhash-rust",
 ]
 
 [[package]]
-name = "xdo-ledger"
+name = "xdis-ledger"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
@@ -1468,7 +1468,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "xdo-proto"
+name = "xdis-proto"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1477,7 +1477,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "xdo-transport"
+name = "xdis-transport"
 version = "0.1.0"
 dependencies = [
  "nix",
@@ -1487,7 +1487,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "xdo-zip"
+name = "xdis-zip"
 version = "0.1.0"
 dependencies = [
  "caseless",
