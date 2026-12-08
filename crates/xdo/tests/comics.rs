@@ -2532,3 +2532,38 @@ fn cores_keep_the_encoders_on_that_many_cores() {
         .unwrap();
     assert_eq!(seen, [mine].into_iter().collect(), "");
 }
+
+/// A Ctrl-C during the scan of the tree, before any work has started, ends the run at once
+/// instead of waiting for the scan, and the same command resumes it.
+#[test]
+fn ctrl_c_during_the_scan_stops_at_once() {
+    let env = Env::new();
+    for i in 0..2 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 4);
+    }
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let child = env.start(&args, &[("XDO_TEST_SLOW_SCAN", "30")]);
+    let lock = env.lib().join(".xdo/lock");
+    let started = std::time::Instant::now();
+    while !lock.exists() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "no lock");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    signal(&child, 1, 0);
+    let (code, err, took) = finish(child);
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("Interrupted before any work started"), "{err}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+
+    let out = env.xdo(&args, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_all_converted(&env, 2, 4);
+}

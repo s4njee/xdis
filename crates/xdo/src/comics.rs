@@ -198,43 +198,25 @@ fn discover(opts: &Options) -> anyhow::Result<Discovered> {
             busy_czbtoavif_dirs: Vec::new(),
         });
     }
-    let mut found = Vec::new();
-    let mut busy = Vec::new();
-    let dir_mode = opts.input.is_dir();
-    if dir_mode {
-        let mut dirs = vec![opts.input.clone()];
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
-                let entry = entry.with_context(|| format!("read {}", dir.display()))?;
-                let path = entry.path();
-                let kind = entry
-                    .file_type()
-                    .with_context(|| format!("read {}", path.display()))?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if kind.is_dir() {
-                    if name.starts_with(".czbtoavif-work-") {
-                        if guard::recently_changed(&path) {
-                            busy.push(path);
-                        }
-                    } else if name != XDO_DIR {
-                        dirs.push(path);
-                    }
-                } else if kind.is_file() && opts.job.matches(&entry.file_name()) {
-                    found.push(path);
-                }
-            }
-        }
-    } else {
-        found.push(opts.input.clone());
+    // Test hook: a scan as slow as one of a large tree on a busy pool.
+    if let Some(secs) = std::env::var("XDO_TEST_SLOW_SCAN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        thread::sleep(Duration::from_secs_f64(secs));
     }
-    found.sort();
+    let dir_mode = opts.input.is_dir();
+    let (found, busy) = if dir_mode {
+        let (mut found, busy) = walk(&opts.input, &opts.job, SCAN_THREADS)?;
+        found.sort();
+        (found, busy)
+    } else {
+        (vec![opts.input.clone()], Vec::new())
+    };
+    let metas = stat_all(&found, SCAN_THREADS)?;
     let mut destinations = HashMap::new();
     let mut candidates = Vec::with_capacity(found.len());
-    for path in found {
-        let meta = path
-            .symlink_metadata()
-            .with_context(|| format!("read {}", path.display()))?;
+    for (path, meta) in found.into_iter().zip(metas) {
         let extension = match &opts.job {
             Job::Comics => Some("cbz".to_string()),
             Job::Exec(e) => e.output_extension.clone(),
@@ -278,6 +260,127 @@ fn discover(opts: &Options) -> anyhow::Result<Discovered> {
     Ok(Discovered {
         candidates,
         busy_czbtoavif_dirs: busy,
+    })
+}
+
+/// Threads for the input scan. Its directory reads and `stat`s wait on the disk, and a busy ZFS
+/// pool serves many of them at once much faster than one after another.
+const SCAN_THREADS: usize = 16;
+
+/// The files under `root` that `job` takes, and the `.czbtoavif-work-*` directories that changed
+/// recently, read by `threads` threads at once. `.xdo` directories are skipped.
+fn walk(root: &Path, job: &Job, threads: usize) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    struct Queue {
+        dirs: Vec<PathBuf>,
+        /// Directories being read now; the walk is over when none are and none wait.
+        reading: usize,
+        error: Option<anyhow::Error>,
+    }
+    let queue = std::sync::Mutex::new(Queue {
+        dirs: vec![root.to_path_buf()],
+        reading: 0,
+        error: None,
+    });
+    let more = std::sync::Condvar::new();
+    let results = std::sync::Mutex::new((Vec::new(), Vec::new()));
+    thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            scope.spawn(|| {
+                let (mut found, mut busy) = (Vec::new(), Vec::new());
+                loop {
+                    let dir = {
+                        let mut q = queue.lock().expect("scan queue");
+                        loop {
+                            if q.error.is_some() {
+                                break None;
+                            }
+                            if let Some(d) = q.dirs.pop() {
+                                q.reading += 1;
+                                break Some(d);
+                            }
+                            if q.reading == 0 {
+                                break None;
+                            }
+                            q = more.wait(q).expect("scan queue");
+                        }
+                    };
+                    let Some(dir) = dir else { break };
+                    let mut subdirs = Vec::new();
+                    let read = read_dir_once(&dir, job, &mut subdirs, &mut found, &mut busy);
+                    let mut q = queue.lock().expect("scan queue");
+                    q.reading -= 1;
+                    match read {
+                        Ok(()) => q.dirs.extend(subdirs),
+                        Err(e) => {
+                            q.error.get_or_insert(e);
+                        }
+                    }
+                    more.notify_all();
+                }
+                let mut r = results.lock().expect("scan results");
+                r.0.extend(found);
+                r.1.extend(busy);
+            });
+        }
+    });
+    if let Some(e) = queue.into_inner().expect("scan queue").error {
+        return Err(e);
+    }
+    Ok(results.into_inner().expect("scan results"))
+}
+
+fn read_dir_once(
+    dir: &Path,
+    job: &Job,
+    subdirs: &mut Vec<PathBuf>,
+    found: &mut Vec<PathBuf>,
+    busy: &mut Vec<PathBuf>,
+) -> anyhow::Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("read {}", path.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if kind.is_dir() {
+            if name.starts_with(".czbtoavif-work-") {
+                if guard::recently_changed(&path) {
+                    busy.push(path);
+                }
+            } else if name != XDO_DIR {
+                subdirs.push(path);
+            }
+        } else if kind.is_file() && job.matches(&entry.file_name()) {
+            found.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// The metadata of each of `paths`, in order, read by `threads` threads at once.
+fn stat_all(paths: &[PathBuf], threads: usize) -> anyhow::Result<Vec<fs::Metadata>> {
+    let per = paths.len().div_ceil(threads.max(1)).max(1);
+    thread::scope(|scope| {
+        let parts: Vec<_> = paths
+            .chunks(per)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|p| {
+                            p.symlink_metadata()
+                                .with_context(|| format!("read {}", p.display()))
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(paths.len());
+        for part in parts {
+            all.extend(part.join().expect("scan thread")?);
+        }
+        Ok(all)
     })
 }
 
@@ -849,6 +952,31 @@ pub fn run(
     signals: Signals,
     out: impl Write,
 ) -> anyhow::Result<Summary> {
+    // The only thread that takes the signals (see `interrupt_signals`). It starts before the scan,
+    // which can take minutes on a large tree: a Ctrl-C then ends the process at once, because
+    // nothing has started yet. Once the loop runs, it drains and then aborts (E7).
+    let interrupts: Arc<std::sync::Mutex<Option<Sender<Event>>>> = Arc::default();
+    let mut signals = signals;
+    let signal_handle = signals.handle();
+    {
+        let interrupts = interrupts.clone();
+        thread::spawn(move || {
+            let _ = signal_mask(SigmaskHow::SIG_UNBLOCK);
+            let mut count = 0;
+            for _ in signals.forever() {
+                let Some(tx) = interrupts.lock().ok().and_then(|t| t.clone()) else {
+                    eprintln!("Interrupted before any work started. Rerun the same command to resume.");
+                    std::process::exit(130);
+                };
+                count += 1;
+                if count >= 3 {
+                    eprintln!("Interrupted. Rerun the same command to resume.");
+                    std::process::exit(130);
+                }
+                let _ = tx.send(Event::Interrupt(count));
+            }
+        });
+    }
     let discovered = discover(opts)?;
     if !opts.ignore_czbtoavif && !discovered.busy_czbtoavif_dirs.is_empty() {
         bail!(
@@ -925,24 +1053,7 @@ pub fn run(
         pages_done: 0,
     };
     driver.reconcile(&discovered.candidates)?;
-    let mut signals = signals;
-    let signal_handle = signals.handle();
-    {
-        let tx = driver.events_tx.clone();
-        thread::spawn(move || {
-            // The only thread that takes the signals (see `interrupt_signals`).
-            let _ = signal_mask(SigmaskHow::SIG_UNBLOCK);
-            let mut count = 0;
-            for _ in signals.forever() {
-                count += 1;
-                if count >= 3 {
-                    eprintln!("Interrupted. Rerun the same command to resume.");
-                    std::process::exit(130);
-                }
-                let _ = tx.send(Event::Interrupt(count));
-            }
-        });
-    }
+    *interrupts.lock().expect("interrupts") = Some(driver.events_tx.clone());
     let result = driver.main_loop();
     signal_handle.close();
     let interrupted = match result {
@@ -2846,6 +2957,49 @@ pub fn summary_text(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_parallel_scan_finds_what_a_plain_walk_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut expected = Vec::new();
+        for a in 0..20 {
+            for b in 0..5 {
+                let d = root.join(format!("s{a}/v{b}"));
+                fs::create_dir_all(&d).unwrap();
+                for c in 0..3 {
+                    let f = d.join(format!("b{c}.cbz"));
+                    fs::write(&f, b"x").unwrap();
+                    expected.push(f);
+                }
+                fs::write(d.join("notes.txt"), b"x").unwrap();
+            }
+        }
+        fs::create_dir_all(root.join(".xdo/units")).unwrap();
+        fs::write(root.join(".xdo/units/staged.cbz"), b"x").unwrap();
+        expected.sort();
+        for threads in [1, 16] {
+            let (mut found, busy) = walk(root, &Job::Comics, threads).unwrap();
+            found.sort();
+            assert_eq!(found, expected);
+            assert!(busy.is_empty());
+            let metas = stat_all(&found, threads).unwrap();
+            assert_eq!(metas.len(), found.len());
+        }
+        assert!(stat_all(&[], 16).unwrap().is_empty());
+
+        // An unreadable directory fails the scan, as it did before.
+        let locked = root.join("s3/v1");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&locked).is_ok(); // root ignores permissions
+        let result = walk(root, &Job::Comics, 16);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("s3/v1"), "{err}");
+        }
+    }
 
     #[test]
     fn human_sizes() {
