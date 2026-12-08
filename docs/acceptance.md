@@ -20,11 +20,11 @@ with interruptions, `b/` for an uninterrupted xdo run, and `c/` for czbtoavif. A
 when it still has JPEG or PNG members.
 
 ```bash
-export ACC=/mnt/raid6/xdo-accept
+export ACC=/mnt/raid6/xdo-accept DEKAI="/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]"
 ```
 
 ```bash
-mkdir -p "$ACC"/{a,b,c} && fd -e cbz -e zip . /mnt/raid6/comics/Dekai -x sh -c 'unzip -Z1 "$1" | grep -qiE "\.(jpe?g|png)$" && stat -c "%s %n" "$1"' sh {} | sort -rn > "$ACC/candidates.txt"
+mkdir -p "$ACC"/{a,b,c} && fd -e cbz -e zip . "$DEKAI" -x sh -c 'unzip -Z1 "$1" | grep -qiE "\.(jpe?g|png)$" && stat -c "%s %n" "$1"' sh {} | sort -rn > "$ACC/candidates.txt"
 ```
 
 ```bash

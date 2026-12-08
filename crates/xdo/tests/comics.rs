@@ -2310,3 +2310,23 @@ fn pushes_wait_for_scratch_space_on_the_worker() {
     assert_eq!(err.matches("waiting for scratch space").count(), 1, "{err}");
     assert_eq!(encodes(&log_path), 4);
 }
+
+#[test]
+fn in_place_replaces_a_zip_at_its_own_path() {
+    let env = Env::new();
+    book(&env.lib().join("Vol.zip"), 3);
+    let args = ["run", "comics-avif", "library", "--in-place"];
+    let out = env.xdo(&args, &[]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("converted Vol.zip"), "{err}");
+    let names: Vec<String> = std::fs::read_dir(env.lib())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != ".xdo")
+        .collect();
+    assert_eq!(names, ["Vol.zip"]);
+    assert!(members(&env.lib().join("Vol.zip"))
+        .iter()
+        .any(|(n, _)| n.ends_with(".avif")));
+}

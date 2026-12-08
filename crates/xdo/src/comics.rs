@@ -244,6 +244,8 @@ fn discover(opts: &Options) -> anyhow::Result<Discovered> {
             None => p,
         };
         let dst = match &opts.output {
+            // In place, an archive is replaced at its own path, `.zip` included, as czbtoavif does.
+            None if matches!(opts.job, Job::Comics) => None,
             // In place, a command whose output has another extension writes beside its input.
             None => Some(with_extension(path.clone())).filter(|d| *d != path),
             Some(root) => {
@@ -1156,7 +1158,14 @@ impl<W: Write> Driver<'_, W> {
                 WorkerRow {
                     name: w.name.clone(),
                     state: state.to_string(),
-                    busy: w.in_flight.len(),
+                    // Tasks the worker holds; past its slots they wait in its queue, and tasks
+                    // being pushed or pulled are not running (E10.1).
+                    busy: w
+                        .in_flight
+                        .values()
+                        .filter(|f| f.stage == Stage::Sent)
+                        .count()
+                        .min(w.slots),
                     slots: w.slots,
                     pages_per_min: w.pages.per_sec(now) * 60.0,
                     push_rate: remote.then(|| w.pushed.per_sec(now)),

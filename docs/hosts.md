@@ -45,17 +45,26 @@ different builds from CachyOS's, so the calibration hashes will differ. That mak
 test of the confirmation prompt, but it should not be accepted for a production run without
 comparing its output.
 
-## Production remote: `apollo`, 192.168.1.115
+## Production remote: `apollo`
 
-Arch Linux on a Ryzen 9 7900X (24 threads). **Unreachable since 2026-12-08** (ssh to port 22 times
-out).
+Arch Linux on a Ryzen 9 7900X (24 threads). Reach it as `apollo`, the `~/.ssh/config` alias for its 10G
+address 192.168.3.1 (this box's USB 10G adapter `enp20s0u1` is 192.168.3.2). Its LAN address
+192.168.1.115 does not answer from here. The Mac is on a separate 10G link to apollo (192.168.2.0/24).
 
-```bash
-ssh 192.168.1.115 sudo pacman -S --needed libavif imagemagick fd
-```
+Set up on 2026-12-08:
+- `libavif` 1.4.2 (aom 3.15.2), `imagemagick` 7.1.2-34 and `fd` 10.5.0, at the versions of apollo's package
+  database (synced 2026-10-22). apollo's own downloads were too slow, so the packages and their
+  signatures came from the Arch Linux Archive snapshot of that day, fetched here and installed with
+  `pacman -U`:
 
-```bash
-xs-rs --install 192.168.1.115
-```
+  ```bash
+  curl -fLO "https://archive.archlinux.org/repos/2026/10/22/extra/os/x86_64/<package>.pkg.tar.zst{,.sig}"
+  ```
 
-Use the same checks as for the Mac.
+- xs-rs: the pinned build (`git f8759509e268`), copied from `~/.local/bin/xs-rs` here. Do not use
+  `xs-rs --install apollo` for this: it installs the GitHub 0.1.0 release, which reports no commit.
+
+These differ from this box (CachyOS builds of aom 3.15.3 and ImageMagick 7.1.2-36), so expect the E8
+mismatch prompt and compare outputs before accepting apollo for a production run.
+
+Use the same checks as for the Mac, with `apollo` as the host.
