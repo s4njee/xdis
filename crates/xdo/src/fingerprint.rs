@@ -232,8 +232,28 @@ fn mtime(path: &Path) -> String {
         .map_or_else(|| "-".into(), |d| d.as_nanos().to_string())
 }
 
-/// The fingerprint without calibration, plus the modification times of the tools and profile:
-/// cheap to compute, and different whenever an upgrade could have changed the output (E8.5).
+/// The shared libraries `tool` loads, from `ldd` (`otool -L` on macOS); none if that fails. A
+/// library can change a tool's output with no change to the tool: a rebuilt libavif of the same
+/// version encodes some pages differently.
+fn libraries(tool: &Path) -> Vec<PathBuf> {
+    let text = if cfg!(target_os = "macos") {
+        output("otool", &["-L", &tool.to_string_lossy()])
+    } else {
+        output("ldd", &[&tool.to_string_lossy()])
+    };
+    text.map(|t| {
+        t.split("; ")
+            .filter_map(|line| line.split_whitespace().find(|w| w.starts_with('/')))
+            .map(|w| PathBuf::from(w.trim_end_matches(':')))
+            .filter(|p| p != tool)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The fingerprint without calibration, plus the modification times of the tools, the libraries
+/// they load, and the profile: cheap to compute, and different whenever an upgrade could have
+/// changed the output (E8.5).
 pub fn cheap_state(profile: &Profile, xs_rs: Option<&Path>) -> String {
     let fields = fields(profile, xs_rs);
     let mut state = serde_json::to_string(&fields).expect("a string map serializes");
@@ -244,6 +264,9 @@ pub fn cheap_state(profile: &Profile, xs_rs: Option<&Path>) -> String {
     for tool in &tools {
         if let Some(p) = resolve(tool) {
             state.push_str(&mtime(&p));
+            for lib in libraries(&p) {
+                state.push_str(&format!(";{}={}", lib.display(), mtime(&lib)));
+            }
         }
     }
     if matches!(profile, Profile::Comics(_)) {
@@ -385,6 +408,19 @@ pub fn collect(profile: &Profile, xs_rs: Option<&Path>, work: &Path) -> Fingerpr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_libraries_a_tool_loads_are_found() {
+        let sh = resolve(OsStr::new("sh")).unwrap();
+        let libs = libraries(&sh);
+        if cfg!(target_os = "linux") {
+            assert!(
+                libs.iter().any(|l| l.to_string_lossy().contains("libc.so")),
+                "{libs:?}"
+            );
+        }
+        assert!(libs.iter().all(|l| l.is_absolute()), "{libs:?}");
+    }
 
     fn fp(pairs: &[(&str, &str)]) -> Fingerprint {
         Fingerprint::new(

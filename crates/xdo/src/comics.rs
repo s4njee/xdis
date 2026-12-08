@@ -792,6 +792,9 @@ struct Driver<'a, W: Write> {
     /// xd prints only what commands print (E13.5): set when a failure was already shown that way.
     failure_shown: bool,
     settled: usize,
+    /// Test hook: `XDO_TEST_STALL=N:SECS` blocks the loop once, for SECS, after N units settle,
+    /// as a slow ledger disk does.
+    stall: Option<(usize, Duration)>,
     mismatch: mismatch::State,
     /// Pages encoded by this invocation (E10.1).
     pages_done: u64,
@@ -873,6 +876,10 @@ pub fn run(
             ..Summary::default()
         },
         settled: 0,
+        stall: std::env::var("XDO_TEST_STALL").ok().and_then(|v| {
+            let (n, secs) = v.split_once(':')?;
+            Some((n.parse().ok()?, Duration::from_secs_f64(secs.parse().ok()?)))
+        }),
         mismatch,
         pages_done: 0,
     };
@@ -1117,6 +1124,10 @@ impl<W: Write> Driver<'_, W> {
                 }
                 Ok(event) => {
                     self.handle(event)?;
+                    if let Some((_, pause)) = self.stall.filter(|(after, _)| self.settled >= *after) {
+                        self.stall = None;
+                        thread::sleep(pause);
+                    }
                     self.take_typed()?;
                     if self.mismatch.quit {
                         let _ = writeln!(self.out, "Quitting.");
@@ -1316,7 +1327,7 @@ impl<W: Write> Driver<'_, W> {
         for i in 0..self.workers.len() {
             let w = &mut self.workers[i];
             if let Some(s) = &w.session {
-                let quiet = now.saturating_duration_since(s.last_seen);
+                let quiet = s.quiet(now);
                 if s.slots.is_none() && now.saturating_duration_since(s.started) > HELLO_TIMEOUT {
                     self.lose_worker(i, "no hello_ack within 30 s")?;
                 } else if s.slots.is_some() && quiet > Duration::from_secs(LOST_AFTER_SECS) {

@@ -2330,3 +2330,38 @@ fn in_place_replaces_a_zip_at_its_own_path() {
         .iter()
         .any(|(n, _)| n.ends_with(".avif")));
 }
+
+/// A coordinator blocked longer than the heartbeat timeout (a slow ledger disk) keeps its workers:
+/// their heartbeats arrived on time, only the loop did not look at them.
+#[test]
+fn a_stalled_coordinator_does_not_lose_its_workers() {
+    let Some(env) = remote_env() else { return };
+    for i in 0..4 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 6);
+    }
+    let log = env.path().join("encodes.log");
+    let log_s = log.to_str().unwrap();
+    let (k, v) = ssh_vars(&env);
+    let args = [
+        "run",
+        "comics-avif",
+        "library",
+        "--in-place",
+        "--chunk-pages",
+        "2",
+    ];
+    let out = env.xdo(
+        &args,
+        &[
+            (k, &v),
+            ("XDO_FAKE_LOG", log_s),
+            SLOW[0],
+            ("XDO_TEST_STALL", "1:20"),
+        ],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains(" lost "), "{err}");
+    assert_all_converted(&env, 4, 6);
+    assert_eq!(encodes(&log), 4 * 7, "no page was encoded twice");
+}

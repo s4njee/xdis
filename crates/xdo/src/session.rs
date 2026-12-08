@@ -7,6 +7,7 @@
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,10 @@ pub struct Session {
     /// Set by `hello_ack`.
     pub slots: Option<u32>,
     pub last_seen: Instant,
+    /// When the reader thread last received a line. Unlike `last_seen`, it keeps time while the
+    /// coordinator's loop is blocked (on a slow disk, say), so a stall there does not make a
+    /// healthy worker look lost.
+    heard: Arc<Mutex<Instant>>,
     pub started: Instant,
     pub gone: bool,
 }
@@ -62,8 +67,10 @@ impl Session {
         session_id: &str,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> io::Result<Session> {
-        let on_event = std::sync::Arc::new(on_event);
+        let on_event = Arc::new(on_event);
         let on_stderr = on_event.clone();
+        let heard = Arc::new(Mutex::new(Instant::now()));
+        let heard_by_reader = heard.clone();
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -78,7 +85,10 @@ impl Session {
                 match line {
                     Ok(line) if line.trim().is_empty() => {}
                     Ok(line) => match decode::<FromWorker>(&line) {
-                        Ok(msg) => on_event(SessionEvent::Message(msg)),
+                        Ok(msg) => {
+                            *heard_by_reader.lock().expect("heard lock") = Instant::now();
+                            on_event(SessionEvent::Message(msg))
+                        }
                         Err(e) => {
                             reason = format!("protocol error: {e}");
                             break;
@@ -104,6 +114,7 @@ impl Session {
             child,
             slots: None,
             last_seen: Instant::now(),
+            heard,
             started: Instant::now(),
             gone: false,
         };
@@ -113,6 +124,12 @@ impl Session {
             session_id: session_id.to_string(),
         })?;
         Ok(session)
+    }
+
+    /// How long since the worker last sent anything, as of `now`.
+    pub fn quiet(&self, now: Instant) -> Duration {
+        let heard = *self.heard.lock().expect("heard lock");
+        now.saturating_duration_since(heard.max(self.last_seen))
     }
 
     pub fn send(&mut self, msg: &ToWorker) -> io::Result<()> {

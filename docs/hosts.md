@@ -70,6 +70,10 @@ Set up on 2026-12-08:
 Byte identity: CachyOS's build of libavif 1.4.2 here and Arch's on apollo encode some pages differently
 (2 of 770 in the rehearsal). Tested with libraries loaded from a temporary folder on apollo: Arch's aom
 3.15.3 and this box's libaom and libyuv change nothing, and this box's `libavif.so` gives identical bytes.
-The calibration texture shows the difference, so `xdo doctor` and every run ask before accepting apollo.
+So apollo now runs this box's package, `libavif-1.4.2-1.1-x86_64_v4` (AVX-512, which the 7900X has). Its
+CachyOS signature was checked here with `pacman-key --verify`. It was copied over and installed on apollo
+with `pacman -U --arch x86_64_v4`, which needs no CachyOS key there (`LocalFileSigLevel = Optional`). Every
+library it links is present on apollo. A `pacman -Syu` on apollo replaces it with Arch's build: install it
+again afterwards, or expect `xdo doctor` to report apollo as not byte-identical.
 
 Use the same checks as for the Mac, with `apollo` as the host.
