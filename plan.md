@@ -1,0 +1,810 @@
+# xdo: implementation plan
+
+xdo is a distributed, fault-tolerant batch runner written in Rust. v1 converts comic archives (CBZ/ZIP) to AVIF
+across two machines. It is also built to run other batch jobs, starting with per-file ffmpeg. It replaces the
+single-host tool [`czbtoavif.rs`](czbtoavif.rs) and must keep that tool's output rules (see E2).
+
+This plan is written so that an agent with no prior context can implement it. Read **Context**, **Decisions** and
+**Architecture** before starting any epic. Every story has acceptance criteria. A story is done only when they pass.
+
+---
+
+## 1. Context
+
+### Machines
+
+| | Coordinator host (this box) | `apollo`, 192.168.1.115 |
+|---|---|---|
+| CPU | Ryzen 9 7950X, 16C/32T, Zen 4 | Ryzen 9 7900X, 12C/24T, Zen 4 |
+| RAM | 61 GB | 30 GB |
+| OS | CachyOS, with packages from `cachyos-extra-znver4` | Arch Linux |
+| Storage | ZFS pool `tank` mounted at `/mnt/raid6` (zstd, recordsize 1M) | Local disk; `/tmp` is a 16 GB tmpfs |
+| Network | `enp18s0`, **1 GbE** | 10 GbE NIC, limited by the coordinator's 1 GbE |
+| Tools | avifenc, avifdec, magick, cargo | ffmpeg, python3, cargo. **No avifenc/avifdec/magick yet** (install with pacman, E0) |
+| Access | n/a | Passwordless SSH from the coordinator worked until 2026-12-08, when ssh to port 22 began timing out |
+
+**Test remote until apollo is back: `mac`, 192.168.2.1.** An M1 Max MacBook Pro: macOS 26.6.2, arm64, 10 cores,
+64 GB. Passwordless ssh works. It has cargo, brew and ffmpeg; avifenc, avifdec, magick, fd and xs-rs still need
+installing (`docs/hosts.md`). Use it for every manual two-host test. It is also the first non-Linux worker, so the
+worker must build and run on macOS (`flock`, `statvfs` and process groups all exist there), and the mismatch check
+(E8) will flag its Homebrew encoder builds, which makes it a good test of that check.
+
+### The data
+
+- The first target is `/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]/`. It holds thousands of CBZ files in
+  about 3,400 directories. Single archives can exceed 1,200 pages.
+- `czbtoavif` is converting this tree in place right now. Books it has finished contain only `.avif` pages. xdo
+  must treat those books as done without any record of the earlier run (story E2.1).
+- Never run xdo against a tree while `czbtoavif` is also converting it (story E1.4 guards against this).
+
+### Existing code
+
+- [`czbtoavif.rs`](czbtoavif.rs) is the single-host tool. It is the **behavioral reference** for the comics job:
+  member safety, naming, encoder arguments, verification, packing and publication. Keep the file in the repo for
+  reference. Do not build it as part of the workspace.
+- **xs-rs** is the Rust rsync work-alike in `../xsyncv4/rs/`: the maintained implementation, with the integration
+  line on `main`. xdo runs it as a subprocess for every byte that crosses the network, using the rsync-style CLI
+  with `--files-from`, `--progress=json` and `--no-fallback`. The deprecated C++ `xs` in `../xsyncv4/src/` and its
+  `--app` protocol are **not** used. `~/Projects/xsyncv4-rs*` are stale copies; ignore them. The changes xdo needs
+  from xs-rs are planned in `../xsyncv4/plan-xdo.md` (stories `XDO-nn`).
+
+## 2. Decisions already made
+
+These were settled with the owner. Do not reopen them in v1.
+
+1. **Language:** Rust (2021 edition, stable toolchain), in a Cargo workspace.
+2. **Topology:** one coordinator on the storage host. It is the only process that reads or writes the library.
+   Workers run on the coordinator host and on `apollo`. Each worker only reads and writes its own scratch
+   directory.
+3. **Transport:** data moves through xs-rs over ssh, one `xs-rs` process per batch of files. All transfers start
+   on the coordinator, which pushes inputs and pulls results. The local worker reads and writes coordinator staging
+   directly and does not use xs-rs. A library and session form of xs-rs (XDO-06) may replace the subprocess later,
+   behind the same `Transport` trait.
+4. **Control plane:** the coordinator starts each remote worker as `ssh <host> <xdo-path> worker --stdio` and
+   speaks NDJSON over that channel. The local worker is the same binary, started as a child process with
+   pipes. There are no listening sockets, no HTTP and no shared filesystem.
+5. **Unit of work for comics:** a task is a **chunk of pages** (default 12) from one archive, not a whole
+   archive. Pages from one large archive spread across both machines.
+6. **State:** a SQLite ledger (WAL mode) on the coordinator holds all state. A coordinator restart resumes from it.
+   Every finished chunk is kept on disk, so a restart never re-encodes it.
+7. **Tools on apollo:** install with `pacman` (`libavif`, `imagemagick`). Differences in tool versions or builds
+   between hosts are expected, and E8 handles them.
+8. **Version mismatches:** the coordinator detects differences between workers and **asks the operator to confirm**
+   before using a worker that differs (E8).
+9. **Ctrl-C:** the first press drains, the second aborts, and every state leaves a run that can resume (E7).
+10. **One job per run in v1.** Queuing several jobs is a v2 topic and is still open for discussion (§9).
+11. **ffmpeg:** per-file jobs in v1 (E9). Chunked (scene-split) encoding is written up for v2 (§8).
+12. **`xd`:** an `fd -x` work-alike that spreads the commands across both machines (E13). `fd` does the
+    searching, on the coordinator.
+
+## 3. Glossary
+
+| Term | Meaning |
+|---|---|
+| **Run** | One invocation's identity: job kind, canonical input root, output root or in-place, and job options. A rerun with the same identity resumes the same run. |
+| **Unit** | The thing that is published: one archive (comics) or one media file (ffmpeg). |
+| **Task** | A piece of a unit that a worker executes: a chunk of pages, or a whole file for per-file jobs. |
+| **Session** | One live connection between the coordinator and one worker process. It ends when the channel closes. |
+| **Slot** | One concurrent task on a worker. Each task runs its tools single-threaded (`avifenc --jobs 1`). |
+| **Fingerprint** | A worker's reported identity: xdo build, tool versions, environment, and the calibration output hash (E8). |
+| **Staging** | The coordinator's private directory for extracted pages, received results and packed archives. |
+| **Scratch** | A worker's private directory for task inputs and outputs. |
+
+## 4. Architecture
+
+```
+coordinator host                                                     apollo
+┌─────────────────────────────────────────────────────────────┐      ┌──────────────────────────┐
+│ xdo run …                                                    │      │ xdo worker --stdio       │
+│  ├─ scanner ─► ledger (SQLite) ◄─ scheduler ─► display       │ ssh  │  ├─ slots × 24           │
+│  ├─ planner: extract pages into staging task directories     │◄────►│  │   avifenc / avifdec    │
+│  ├─ transport: local | xs-rs (push in/, pull out/) ──────────┼xs-rs►│  └─ scratch:             │
+│  ├─ finalizer: pack, verify, commit (atomic rename)          │      │     ~/.cache/xdo/<run>/  │
+│  └─ local worker (child process, stdio) slots × 30           │      └──────────────────────────┘
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Workspace layout
+
+```
+xdo/
+  Cargo.toml            workspace
+  crates/
+    xdo-proto/          control-plane message types (serde) and protocol version constant
+    xdo-ledger/         SQLite schema, migrations, typed queries
+    xdo-jobs/           the Job trait; comics_avif; command (per-file template)
+    xdo-zip/            ZIP planning, extraction, packing and verification for comics (port of ZIP_HELPER)
+    xdo-transport/      the Transport trait; LocalTransport; XsRsTransport (runs the xs-rs CLI)
+    xdo/                binaries: `xdo` (CLI, coordinator, worker, scheduler, signals, display) and `xd` (E13)
+  czbtoavif.rs          reference only, not a workspace member
+  plan.md
+```
+
+Crates to use: `tokio` (rt-multi-thread, process, signal, io-util, sync, time), `rusqlite` (`bundled`), `serde`,
+`serde_json`, `clap` (derive), `zip` (read, raw copy, write), `xxhash-rust` (`xxh3`), `tracing` and
+`tracing-subscriber`, `thiserror`, `anyhow` (binary only), `nix` (`setsid`, `killpg`, `statvfs`), `toml`,
+`tempfile` (tests). xs-rs is an external program, not a dependency: xdo finds it at the configured absolute path.
+
+### The Job trait
+
+```rust
+pub trait Job: Send + Sync + 'static {
+    /// Stable identifier, for example "comics-avif".
+    fn kind(&self) -> &'static str;
+    /// Tools the job needs on a worker, with the commands that report their versions (used by E8).
+    fn requirements(&self) -> Requirements;
+    /// Coordinator: list candidate units under the input root. Reads directories and metadata only.
+    fn discover(&self, ctx: &RunCtx) -> Result<Vec<UnitCandidate>>;
+    /// Coordinator: decide cheaply whether a unit is already done (comics: central-directory check).
+    fn classify(&self, ctx: &RunCtx, unit: &UnitCandidate) -> Result<Classification>; // Todo | Done | Empty
+    /// Coordinator: write task input directories into staging and return the task specs.
+    fn plan(&self, ctx: &RunCtx, unit: &Unit, staging: &Path) -> Result<Vec<TaskSpec>>;
+    /// Worker: run one task from input_dir into output_dir. Must write output_dir/manifest.json last.
+    /// Must not touch anything outside output_dir, and must stop promptly when cancel fires.
+    fn execute(&self, task: &TaskSpec, input_dir: &Path, output_dir: &Path, cancel: CancelToken)
+        -> Result<TaskManifest, TaskError>;
+    /// Coordinator: combine verified task outputs into a publication candidate (comics: pack and verify).
+    fn finalize(&self, ctx: &RunCtx, unit: &Unit, results: &[TaskResult]) -> Result<Publication>;
+}
+```
+
+The core (E6) performs the publication, which is the commit protocol. Jobs never rename into the library.
+
+### Staging and scratch layout
+
+```
+<input-root>/.xdo/runs/<run-id>/            coordinator staging; the scanner always skips .xdo
+  units/<unit-id>/tasks/<task-idx>/          task input: pages/<n>.<jpg|png> and task.json
+  units/<unit-id>/incoming/<task-idx>/       pull destination; its contents are unverified
+  units/<unit-id>/done/<task-idx>/           verified task outputs (renamed here from incoming/)
+  errors.log
+<book-dir>/.xdo-part-<run-id>-<unit-id>      the packed archive, in the source's own folder so rename is atomic
+~/.cache/xdo/<run-id>/<session-id>/{in,out}  worker scratch (local worker: unused, it reads staging directly)
+~/.local/state/xdo/xdo.db                    the ledger (XDG_STATE_HOME)
+```
+
+Writing the part file in the archive's own folder keeps the rename on one filesystem, even if a subfolder is a
+separate ZFS dataset.
+
+### Task lifecycle
+
+```
+pending → staged → pushing → queued@worker → running → pulling → verifying → done
+   ▲                  │            │              │          │           │
+   └──── requeue ─────┴────────────┴──────────────┴──────────┴───────────┘
+      (transient error, lost session, cancel or drain-abort; attempts += 1 unless the cause was a lost worker)
+running → failed(deterministic)   on the second deterministic failure, on two different workers when possible
+```
+
+Local tasks skip `pushing` and `pulling`. Unit states are: `pending → planning → encoding → finalizing →
+committing → committed | skipped(empty | no-work | not-smaller) | failed`.
+
+### Control protocol (NDJSON, one object per line, `"v":1`)
+
+| Coordinator → worker | Worker → coordinator |
+|---|---|
+| `hello {proto, run_id, session_id, scratch_hint}` | `hello_ack {proto, xdo_version, git_rev, slots, scratch_root, fingerprint}` |
+| `run_task {task_id, epoch, job, spec, input_dir, output_dir}` | `task_started {task_id, epoch}` |
+| `cancel_task {task_id, epoch}` | `task_progress {task_id, epoch, done, total}` |
+| `release {task_ids}`: delete scratch after a verified pull | `task_done {task_id, epoch, manifest}` |
+| `drain {}`: accept no more tasks, finish the current ones | `task_failed {task_id, epoch, class, error}` with class `transient`, `deterministic` or `capability` |
+| `abort {}`: cancel everything, clean up, exit | `heartbeat {busy, load1}` every 5 s |
+| `ping {}` | `fingerprint_changed {fingerprint}` and `bye {reason}` |
+
+The coordinator ignores a message whose `epoch` does not match the task's current lease. EOF on stdin means
+`abort`. A worker never outlives its session.
+
+---
+
+## 5. Epics and user stories
+
+The story format is: *As the operator, I want …, so that …*. The acceptance criteria (AC) are binding. The phrase
+"the test" means an automated test in `cargo test` unless it says *manual*.
+
+### E0: Workspace, prerequisites and conventions
+
+- **E0.1: Workspace skeleton.** As the implementer, I want the Cargo workspace from §4 to build with
+  `cargo build`, `cargo clippy -- -D warnings` and `cargo fmt --check`.
+  *AC:* a CI script `scripts/check.sh` runs all three plus `cargo test`, and it passes on an empty skeleton.
+- **E0.2: Prepare the remotes.** As the operator, I want each remote to have the encoders.
+  *AC (manual, documented in `docs/hosts.md`):* on apollo, `sudo pacman -S --needed libavif imagemagick fd`. On the
+  Mac test remote, `brew install libavif imagemagick fd`. On each, `avifenc --help` lists `--qcolor`, `--yuv` and
+  `--depth`, and `avifdec --version` and `magick -version` work.
+- **E0.3: xs-rs available.** As the operator, I want one pinned xs-rs build on both hosts.
+  *AC:* depends on XDO-01 (`xs-rs --install apollo` from the pinned build). `xdo doctor` (E10.3) confirms that
+  `xs-rs --version` reports the same commit locally and on apollo, and that a 1-file push and pull with
+  `--no-fallback` succeed. The current `~/.local/bin/xs-rs` is a `rs/usb-progress` build; replace it with the pinned
+  one.
+- **E0.4: Config file.** As the operator, I want one TOML file that describes the workers.
+  *AC:* `~/.config/xdo/xdo.toml` is parsed and validated, and errors name the field:
+  ```toml
+  [coordinator]
+  xs_rs_path = "/home/sanjee/.local/bin/xs-rs"  # the pinned build (XDO-01)
+  fd_path = "/usr/bin/fd"                       # used by xd (E13)
+
+  [[worker]]
+  name = "local"
+  kind = "local"
+  slots = 30            # default: nproc - 2
+
+  [[worker]]
+  name = "apollo"
+  kind = "ssh"
+  host = "192.168.1.115"  # or an ~/.ssh/config alias
+  slots = 24            # default: the worker's nproc
+  scratch = "~/.cache/xdo"
+  xs_rs_path = "/home/sanjee/.local/bin/xs-rs"  # passed to xs-rs as --rsync-path
+  ```
+
+### E1: Run ledger, run identity and resume
+
+- **E1.1: Schema and migrations.** As the implementer, I want the ledger to be the single source of truth.
+  *AC:* migrations create these tables: `runs`, `units`, `tasks`, `attempts`, `sessions`, `approvals`,
+  `commit_intents` and `classify_cache`. The DB is opened with `journal_mode=WAL` and `synchronous=FULL`.
+  Every state transition is one transaction. Source identity is stored as **raw columns** (`size`, `mtime_ns`,
+  `dev`, `ino`, `ctime_ns`), never as a hash, because Rust's `DefaultHasher` (which czbtoavif used) is not stable
+  across compiler versions. A test kills the process during random transitions, reopens the DB, and finds it
+  consistent.
+- **E1.2: Run identity.** As the operator, I want rerunning the same command to resume, not restart.
+  *AC:* the run identity is the job kind, the canonical input, the canonical output (or in-place) and a hash of the
+  job options (xxh3 over canonical JSON). A matching run resumes. `--fresh` starts a new run and leaves
+  committed units alone. `xdo runs` lists runs with their state and counts.
+- **E1.3: Reconcile on start.** As the operator, I want a crashed or interrupted run to resume cleanly.
+  *AC:* on start, every task in `pushing`, `queued`, `running`, `pulling` or `verifying` returns to `staged`.
+  `incoming/*` directories are deleted. Every `done/<idx>` directory without a matching ledger row is checked
+  against its `manifest.json` (sizes and xxh3). If it matches, it is adopted; otherwise it is deleted. Units in
+  `committing` go through E6.3. A test seeds each state and checks the result.
+- **E1.4: Exclusive run lock.** As the operator, I want protection against two runs on one tree.
+  *AC:* xdo takes an `flock` on `<input-root>/.xdo/lock` for the whole run, and a second xdo fails with a clear
+  message. If a `czbtoavif` process is running (`/proc` scan), or a `.czbtoavif-work-*` directory changed in the
+  last 10 minutes, xdo refuses to start unless `--ignore-czbtoavif` is given.
+
+### E2: Comics job, `comics-avif`
+
+Port the behavior of `czbtoavif.rs`. Where this section and the reference differ, this section wins.
+
+- **E2.1: Discover and classify archives.** As the operator, I want finished archives skipped without reading
+  their pages, including archives finished by `czbtoavif`.
+  *AC:*
+  - Walk the input recursively. Units are regular files ending `.cbz` or `.zip` (case-insensitive). Skip
+    directories named `.xdo` and `.czbtoavif-work-*`. Count zero-byte files as `empty`.
+  - Classify by reading **only the central directory**: if no entry is an eligible image (E2.2), the unit is
+    `Done(no-work)`. If the only eligible images are PNGs, also check them for animation (E2.2) before deciding.
+  - Cache classifications in `classify_cache` keyed by the raw stat columns, so a resumed scan of an unchanged
+    tree opens no archives.
+  - On a copy of 200 Dekai books, half of them already converted by czbtoavif, the converted half is classified
+    `Done` and the rest `Todo`.
+- **E2.2: Plan the archive.** As the operator, I want the same safety and naming rules as czbtoavif.
+  *AC:* unit tests cover each rule:
+  - Reject the archive (the unit fails) if any member name contains NUL or `\`, has an empty, `.` or `..` path
+    component, starts with a drive letter (`^[A-Za-z]:`), or is a symlink (`external_attr >> 16` is `S_IFLNK`).
+    Also reject it if two members collide after casefolding (use Unicode full casefold: the `caseless` crate, or
+    `to_lowercase` as a documented approximation).
+  - Eligible images are non-directory members whose suffix is `.jpg`, `.jpeg` or `.png`, case-insensitive.
+  - A PNG is animated, and skipped, if an `acTL` chunk appears before `IDAT` or `IEND`. A bad signature or a
+    truncated or invalid chunk header fails the archive. Chunk lengths are bounded by the member size.
+  - Target name: replace the suffix with `.avif`. If that name collides (casefolded) with any source member
+    or an earlier target, use `<original name>.avif`, then `<original name>.<n>.avif` for n = 2, 3, …
+- **E2.3: Extract into chunks.** As the operator, I want each archive split into tasks of about 12 pages.
+  *AC:* eligible pages, in member order, are grouped into chunks of `--chunk-pages` pages (default 12, range
+  1–256). A chunk never spans two archives. Each chunk directory holds `pages/<n>.jpg` or `pages/<n>.png`, where
+  `n` is the global page index, plus `task.json`. `task.json` lists, for each page, the member index, name,
+  CRC32, uncompressed size and compressed size. Extraction streams with a bounded buffer and never loads a page
+  fully into memory.
+- **E2.4: Encode on the worker.** As the operator, I want byte-identical encoder behavior.
+  *AC:*
+  - Per page, run `avifenc --codec aom --qcolor 85 --qalpha 100 --yuv 444 --depth 10 --speed 6 --jobs 1 IN OUT`.
+  - If it fails with stderr containing both `gray ICC profile` and `incompatible`, run
+    `magick -limit thread 1 IN -profile <srgb.icc> -define png:color-type=6 <OUT>.srgb.png` and encode that file
+    instead. The sRGB profile comes from `XDO_SRGB_ICC` (accept `CZBTOAVIF_SRGB_ICC` as an alias) or the first
+    path that exists in czbtoavif's list. If magick or the profile is missing, the task fails with class
+    `capability`.
+  - Verify with `avifdec --jobs 1 --info OUT`: stdout and stderr combined must contain `Bit Depth: 10` and
+    `Format: YUV444`, matched as czbtoavif matches them (key trimmed of `*`, case-insensitive, first token of the
+    value).
+  - Write `manifest.json` last: for each page, the index, output name, size and xxh3-128.
+  - Every child process runs in its own process group and is killed (`killpg`) on cancel.
+  - On the same host with the same avifenc, the output AVIF bytes are identical to czbtoavif's for 50 sample
+    pages.
+- **E2.5: Pack and verify.** As the operator, I want a correct archive.
+  *AC:*
+  - Write `.xdo-part-<run>-<unit>` in the source's folder. Members appear in source order.
+  - Image members are replaced by their AVIF under the target name, STORED, with the original
+    `last_modified` time, comment, unix permissions and external attributes.
+  - Directories are kept. Every other member is **raw-copied** with its original compression and CRC. This is a
+    deliberate change from czbtoavif, which re-compressed them.
+  - The archive comment is kept. ZIP64 is enabled when needed.
+  - Before packing, the source's stat must be unchanged, and each planned member's name, CRC and size must match
+    the plan.
+  - After packing, reopen the part and check: the member count equals the source's, every CRC is read and
+    verified, and every AVIF member's xxh3 matches the task manifest.
+- **E2.6: Publication modes.** As the operator, I want in-place and output-directory modes, as before.
+  *AC:*
+  - `--in-place`: copy the source's permissions to the part, fsync it, recheck that the source is unchanged,
+    rename it over the source, and fsync the directory.
+  - `--output DIR`: the destination is `DIR/<relative path>` with a `.cbz` extension. Parent directories must be
+    real directories, never symlinks. Publish with `renameat2(RENAME_NOREPLACE)`, falling back to `link` + `unlink`.
+    If the destination exists, the unit is `skipped`.
+  - Input and output must not contain each other. Two inputs that map to one destination are an error before any
+    work starts.
+  - `--smaller-only`, which is valid only with `--in-place`, keeps the original when the part is not smaller
+    (`skipped(not-smaller)`).
+  - An archive with no eligible pages is `skipped(no-work)`.
+  - If any page fails, the unit fails, the original is kept, and every page error goes to `errors.log` with the
+    page number and member name.
+
+### E3: Worker
+
+- **E3.1: Worker process.** As the operator, I want one worker binary that behaves the same locally and remotely.
+  *AC:* `xdo worker --stdio` speaks §4's protocol. It reports its fingerprint (E8.1) in `hello_ack`, and runs at
+  most `slots` tasks at once. Before accepting tasks it takes an `flock` on `<scratch>/<run-id>/worker.lock`, so
+  only one worker per host serves a run. At start it deletes scratch from other sessions of the same run.
+- **E3.2: The worker never outlives its session.** As the operator, I want no orphaned encoders on any host.
+  *AC:* EOF on stdin, a broken pipe, `abort`, SIGTERM or SIGHUP each kill every task's process group, delete
+  this session's scratch, and exit within 3 s. A test kills the coordinator with SIGKILL and finds no `avifenc`
+  left on the worker host within 5 s, with apollo simulated by `ssh localhost`.
+- **E3.3: Error classes.** As the operator, I want failures classified so retries are sensible.
+  *AC:* a non-zero exit or verification failure on a page is `deterministic`. A missing tool or profile is
+  `capability`. A worker-side I/O error (`ENOSPC`, `EIO`) and a kill by cancel are `transient`. Classes are part
+  of `task_failed`.
+
+### E4: Transport
+
+- **E4.1: The Transport trait.** As the implementer, I want the scheduler to stay independent of how bytes move.
+  *AC:* `Transport::push(batch) -> Vec<(task, Outcome)>` and `Transport::pull(batch) -> Vec<(task, Outcome)>`,
+  where `Outcome` is `Success`, `Failed(e)`, `Cancelled` or `Unknown`. `LocalTransport` is a no-op that hands out
+  the staging paths. `XsRsTransport` runs one xs-rs process per batch:
+  ```sh
+  xs-rs -a --no-fallback --rsync-path=<worker xs_rs_path> -e "ssh -F <private ssh config>" \
+        --progress=json -0 --files-from=<list> <src-root>/ <dst-root>/
+  ```
+  - Push: `<staging-root>/` → `<host>:<scratch>/in/`. Pull: `<host>:<scratch>/out/` → `<staging-root>/incoming/`.
+  - The NUL-separated list names **every file** individually, relative to the source root, and never a
+    directory.
+  - Parse stdout as JSON lines (`progress`, `file`, `complete`, plus `error` once XDO-02 lands). Drain stderr
+    separately into the log.
+  - Exit 0 means every listed file arrived. For exit 23 or 24, or an `error` record, check each task in the batch
+    against its manifest, and mark only the incomplete tasks `Failed`. Exit 20 after xdo's own SIGTERM is
+    `Cancelled`. Any other code, or a missing `complete` record, makes every task in the batch `Unknown`.
+- **E4.2: Headless ssh with an owned control master.** As the operator, I want transfers to start fast and never
+  prompt.
+  *AC:*
+  - For each ssh worker, the coordinator starts `ssh -MNf -o ControlPath=<private sock> -o BatchMode=yes <host>`.
+  - It writes a private ssh config with that `ControlPath`, `BatchMode yes`, `StrictHostKeyChecking yes` and
+    `ServerAliveInterval 5`. That config is used for xs-rs (`-e "ssh -F …"`) and for the worker channel.
+  - On exit it stops the master (`ssh -O exit`).
+  - If the master dies, it is restarted with backoff, and transfers in flight fail as `transient`.
+  - A test with an unknown host key fails within 1 s, without a prompt.
+- **E4.3: Batching and prefetch.** As the operator, I want remote slots never to wait on the network.
+  *AC:* each remote worker has a prefetch target of `ceil(slots × 1.5)` tasks either pushed or queued. Ready tasks
+  for one worker are batched (up to 32, or whatever is ready within 200 ms) into one push. At most 2 pushes and
+  2 pulls are in flight per worker. With the real 1 GbE link and a fake encoder that sleeps 2 s per page,
+  apollo's slot utilization stays at or above 95% (measured from heartbeats).
+- **E4.4: Verify before trusting.** As the operator, I want corrupted transfers caught.
+  *AC:* after a pull, compare each file to the worker's manifest (size and xxh3-128). Use the `xxh3_128` in
+  xs-rs's `file` records once XDO-05.1 lands; otherwise hash locally. On a match, `rename incoming/<idx>` to `done/<idx>` and
+  send `release`. On a mismatch, mark the task `transient`, delete the incoming directory, and retry. `Unknown`
+  outcomes are never treated as success.
+
+### E5: Scheduler, leases and retries
+
+- **E5.1: Open-unit window.** As the operator, I want archives to finish in order and staging to stay bounded.
+  *AC:* at most `--open-units` archives (default 4) are planned at once. Tasks are handed out earliest unit first,
+  so the oldest open archive finishes first. A unit is planned only when its window slot frees. Staging bytes
+  are tracked and shown.
+- **E5.2: Leases.** As the operator, I want a lost worker's tasks to go back to the queue at once.
+  *AC:* a lease is `(task, session, epoch)`. A session ends after 3 missed heartbeats (15 s), on channel EOF, or on
+  a protocol error. Its tasks return to `staged` with a new epoch. Late messages carrying an old epoch are
+  ignored. Each task also has a deadline of `pages × 120 s` (configurable). When it passes, the task is
+  cancelled and requeued as `transient`.
+- **E5.3: Retry policy.** As the operator, I want transient problems retried and broken inputs isolated.
+  *AC:*
+  - `transient`: up to 5 attempts with backoff of 2, 4, 8 and 16 s.
+  - A lost session does not count as an attempt.
+  - `deterministic`: retry once, preferring a different worker. A second deterministic failure fails the unit.
+  - `capability`: route only to workers that have the capability. If none does, fail the unit with a message
+    naming the missing tool.
+  - Every attempt is recorded in `attempts`.
+- **E5.4: Worker reconnection.** As the operator, I want apollo restored automatically after a reboot or network
+  blip.
+  *AC:* a dead SSH worker is restarted with backoff from 5 s to a 60 s cap. Each restart is a new session, and E8
+  checks its fingerprint again. A test drops the link with `iptables` or by killing ssh, and the run completes.
+
+### E6: Commit protocol and crash recovery
+
+- **E6.1: Commit through an intent.** As the operator, I want every archive either fully replaced or untouched,
+  even across crashes.
+  *AC:* the commit sequence is:
+  1. fsync the part.
+  2. Insert a `commit_intents` row: the part path, size and xxh3, the source's stat columns, and the destination.
+  3. Recheck the source.
+  4. Rename.
+  5. fsync the directory.
+  6. Mark the unit `committed` and delete the intent, in one transaction.
+- **E6.2: Clean staging after commit.** *AC:* after the commit, the unit's staging directory is deleted.
+  Committed units keep their stats (bytes before and after) in the ledger.
+- **E6.3: Recover an interrupted commit.** As the operator, I want a crash at any step of E6.1 resolved on restart.
+  *AC:* for each remaining intent:
+  - If the destination's size and xxh3 equal the part's, mark the unit committed and delete any leftover part.
+  - Else, if the source matches the recorded stat, keep the part when it still verifies and repeat the commit
+    from step 3; otherwise delete it and re-finalize.
+  - Otherwise, fail the unit with "source changed during commit".
+  A fault-injection test aborts after each step of E6.1 and checks every outcome.
+
+### E7: Ctrl-C and clean exits
+
+- **E7.1: Signal state machine.** As the operator, I want Ctrl-C to stop the run smoothly at any moment.
+  *AC:*
+  - **Running → Draining** on the first SIGINT, or on SIGTERM. Plan no new units, lease no new tasks, and send
+    `drain` to every worker. Let tasks in flight finish, and pull, verify and commit any unit whose tasks all
+    completed. Units that are partly encoded keep their `done/` chunks for the next run. The display shows
+    "Draining: N tasks in flight (local a, apollo b). Press Ctrl-C again to abort."
+  - **Draining → Aborting** on the second SIGINT. Send SIGTERM to every xs-rs process group (it exits 20 and removes its temporary files on both hosts, as XDO-04.1
+    tests), send `abort` to every
+    worker, kill local process groups, delete `incoming/*`, and return leased tasks to `staged`. This finishes
+    within 5 s. Units in the middle of a commit finish the step they are in. A rename is never interrupted
+    halfway, and E6 covers everything else.
+  - **Third SIGINT:** exit immediately with code 130. The ledger is consistent at any instant (E1.1), and
+    E1.3 cleans up on the next start.
+  - Exit codes: `0` all done; `1` some units failed; `2` usage or config error; `3` a mismatch needs
+    confirmation in non-interactive mode; `130` interrupted (resumable).
+- **E7.2: Isolate children from the terminal.** As the operator, I want Ctrl-C to reach only the coordinator.
+  *AC:* xs-rs processes, the local worker, the ssh processes and every `xd` command run in their own process groups (`setsid` or
+  `process_group(0)`), so the terminal's SIGINT does not reach them. The coordinator alone decides how they stop.
+- **E7.3: End-to-end interrupt test.** As the operator, I want proof that every interruption point can resume.
+  *AC:* a test sends 1, 2 or 3 SIGINTs at random moments (500 trials with a fake encoder) and then reruns. Every
+  final archive verifies, no archive is half-replaced, no orphan process or scratch directory remains, and
+  the total number of encoded pages is at most the pages needed plus the chunks that were in flight.
+- **E7.4: Drain with a deadline.** As the operator, I want a bounded drain under systemd.
+  *AC:* `--drain-timeout 120s`. When it expires, Draining becomes Aborting.
+
+### E8: Mismatch detection and confirmation
+
+**Goal:** the coordinator notices when workers, or the same worker across sessions or runs, differ in ways that
+could change output. It explains the difference and asks the operator before using that worker. This matters:
+CachyOS ships `znver4`-tuned builds of libavif and libaom while apollo runs generic Arch builds, so identical
+version strings can still produce different bytes.
+
+- **E8.1: Worker fingerprint.** As the operator, I want each worker to report everything that affects output.
+  *AC:* the fingerprint includes:
+  - xdo's version, git revision and control protocol version.
+  - OS name and version, and kernel.
+  - CPU model.
+  - For each required tool: its resolved path, the first line of its version output, and for avifenc the
+    libavif version plus codec versions (aom) as `avifenc --version` reports them.
+  - magick's version.
+  - The sRGB profile's path and xxh3.
+  - `xs-rs --version` on the worker host (ssh workers only; from XDO-05.2's `start` record once it lands).
+  - **Calibration:** the worker runs the job's calibration set and reports the xxh3 of each output.
+
+  The calibration set is built into the binary. For comics it is three tiny generated images: a color JPEG, an
+  RGBA PNG, and a grayscale-ICC JPEG that triggers the fallback path. Calibration takes under 5 s. The
+  fingerprint is canonical JSON, and its xxh3 is the fingerprint ID.
+- **E8.2: Baseline and comparison.** As the operator, I want differences sorted by how much they matter.
+  *AC:*
+  - The **baseline** is the fingerprint accepted when the run first started, normally the local worker's. It is
+    stored in `runs`.
+  - Each session's fingerprint is compared with the baseline field by field:
+    - **Blocking** (the worker cannot be used): a different protocol version, or a missing required tool.
+    - **Confirm**: a different tool version, tool path, codec version, xdo git revision, xs-rs commit, profile
+      hash, or **calibration output hash**.
+    - **Info**: OS, kernel or CPU model alone.
+  - Blocking and confirm differences go through E8.3. Info differences are logged only.
+- **E8.3: Interactive confirmation.** As the operator, I want to see the difference and decide.
+  *AC:* the coordinator prints a table of the differing fields, showing the baseline and the worker side by
+  side, and asks:
+  `[a] accept for this run   [e] exclude this worker for this run   [b] use this worker as the new baseline   [q] quit`.
+  - While the prompt waits, other workers keep running. The worker in question gets no tasks.
+  - The decision is stored in `approvals`, keyed by `(run, fingerprint ID)`, so a resume with an unchanged
+    fingerprint does not ask again.
+  - `b` re-baselines. Units that are already committed are not redone. Open units with chunks from the old
+    baseline are listed, and the operator chooses whether to re-encode them or keep them as they are.
+  - Choosing `b` or `a` with a calibration difference requires typing `yes`.
+- **E8.4: Non-interactive mode.** As the operator, I want unattended runs to be safe.
+  *AC:*
+  - When stdin is not a TTY, a confirm-class difference excludes the worker and logs the fingerprint ID. If no
+    worker is left, xdo exits with code 3.
+  - `--accept-mismatch <fingerprint-id>` (repeatable) and `--exclude-worker <name>` pre-answer the prompt.
+  - `xdo doctor` prints every worker's fingerprint ID and diff, so the operator can copy the ID.
+- **E8.5: Changes during a run.** As the operator, I want an upgrade in the middle of a run (a `pacman -Syu` on
+  apollo) noticed.
+  *AC:*
+  - Every 10 minutes, and on every reconnect, workers recompute the cheap part of the fingerprint (tool paths,
+    `--version` output and file mtimes). They rerun calibration only if that part changed. A change sends
+    `fingerprint_changed`.
+  - The coordinator drains that worker. Its tasks in flight finish, but their results are held in `verifying`,
+    not accepted, until the operator decides. Then it prompts as in E8.3.
+  - A test swaps a fake avifenc's version mid-run and observes the drain and the prompt.
+- **E8.6: Consistency within an archive.** As the operator, I want each archive's chunks to come from one
+  accepted fingerprint group.
+  *AC:*
+  - Each task records the fingerprint ID that produced it.
+  - At finalize, if an archive mixes fingerprint IDs that the operator accepted as "different output" (a
+    calibration difference), finalizing pauses and asks once per run: `[k] keep mixed` or `[r] re-encode the
+    minority chunks on the baseline`.
+  - The choice is remembered. A test covers both answers.
+
+### E9: Generic per-file command job (ffmpeg v1)
+
+- **E9.1: Command template job.** As the operator, I want to run any one-file-in, one-file-out tool across
+  both machines.
+  *AC:* `xdo run command --job job.toml INPUT --output DIR` (or `--in-place`). The job file:
+  ```toml
+  kind = "command"
+  match = ["*.mkv", "*.mp4"]                # globs, case-insensitive
+  output_extension = "mkv"
+  command = ["ffmpeg", "-hide_banner", "-nostdin", "-i", "{input}", "-c:v", "libsvtav1",
+             "-preset", "6", "-crf", "30", "-c:a", "copy", "{output}"]
+  verify = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", "{output}"]
+  tools = ["ffmpeg", "ffprobe"]              # used for capability checks and the E8 fingerprint
+  timeout_per_gb = "2h"
+  ```
+  - One task per file. The whole file is pushed and the output pulled through xs-rs.
+  - This job and `xd` (E13) share one implementation, the `exec` job: E9 is its TOML form, and E13 is its fd-style
+    command line.
+  - The output is verified by `verify` (non-zero exit means failure), then committed through E6.
+  - Template placeholders are only `{input}` and `{output}`, substituted as whole argv elements. There is no shell.
+  - E8 calibration for command jobs runs each tool's version command only. There is no output calibration in v1.
+- **E9.2: Large-file transport.** *AC:*
+  - For a single file over 1 GB, push with xs-rs `-j 8`, and try `--direct` (measured; keep it only if faster on the
+    1 GbE link).
+  - Each worker keeps at most `slots` files in scratch.
+  - Workers report free scratch space (`statvfs`) in every heartbeat. The coordinator waits, rather than fails,
+    when a push would leave less than 10% free.
+
+### E13: `xd`, a distributed `fd -x`
+
+**Goal:** `xd <fd arguments> -x <command> -jN` behaves exactly like `fd <fd arguments> -x <command> -jN`, except
+that the commands run on both machines. `fd` still finds the files, on the coordinator. xd sends each command
+to a worker and brings back the files the command creates or changes.
+
+Example: `xd -e mkv -x ffmpeg -i {} -c:v libsvtav1 -crf 30 {.}.av1.mkv -j4`.
+
+Facts about `fd` 10.5.2 (installed on the coordinator) that xd must match. E13.8 checks them against the real
+`fd`:
+- `-x/--exec` runs the command once per result, in parallel. Everything after `-x` belongs to the command until
+  a `\;` (or `;` as its own argument), after which fd arguments resume.
+- Placeholders: `{}` path, `{/}` basename, `{//}` parent, `{.}` path without extension, `{/.}` basename without
+  extension, `{{` and `}}` for literal braces. With no placeholder, `{}` is appended.
+- Paths are printed relative to the current directory, with a `./` prefix when the search root is implicit
+  (`./sub/b.txt`). `{.}` strips that prefix (`sub/b`) and `{//}` keeps it (`./sub`).
+- Each command's stdout and stderr are buffered and printed together when it finishes, never interleaved with
+  another command's. Completion order is not guaranteed.
+- The exit status is 1 if any command fails, and 0 otherwise.
+- `-j/--threads` defaults to the number of CPU cores (maximum 64) and sets both search and execution parallelism.
+- `-X/--exec-batch` runs one command with all the results (`--batch-size` splits it).
+
+Stories:
+
+- **E13.1: Argument passthrough.** As the operator, I want every fd option to work unchanged.
+  *AC:*
+  - xd takes out only `-x/--exec` with its command, `-X/--exec-batch`, `-j/--threads`, and its own options. Its
+    own options are all long and start with `--xd-`, so they cannot collide with fd's: `--xd-hosts`,
+    `--xd-local-only`, `--xd-fresh`, `--xd-env`, `--xd-dry-run`.
+  - Every other argument goes, in order, to `fd --print0 --color never …`, run on the coordinator in the current
+    directory.
+  - Without `-x` or `-X`, xd simply runs fd (`xd -e mkv` equals `fd -e mkv`).
+  - xd uses the `fd` binary configured in `xdo.toml`, so search results are identical.
+- **E13.2: Placeholders exactly like fd.** *AC:*
+  - xd does the substitution itself, on the coordinator, using fd's rules above.
+  - Each command is a plain argv; there is no shell, as with fd.
+  - A table test compares xd's expansion with what the real fd passes to `printf '%s\0'` for 200 generated paths,
+    including spaces, newlines, leading dashes, non-UTF-8 bytes, dotfiles, files without an extension, `a.tar.gz`,
+    and absolute search roots.
+- **E13.3: Local tasks are fd itself.** *AC:* a task assigned to the local worker runs in the real current
+  directory with the real paths, exactly as fd would run it. Nothing is staged or copied.
+- **E13.4: Remote tasks run in a mirror directory.** As the operator, I want a remote command to see the same
+  relative paths and leave the same results.
+  *AC:*
+  - For a remote task, xd pushes the input file to `<scratch>/xd/<task>/root/<path as fd printed it>`. If the
+    search root is absolute, it goes under `root/` plus the absolute path.
+  - The worker runs the substituted argv with `<scratch>/xd/<task>/root` as its working directory, so `{}`,
+    `{.}` and `{//}` mean the same relative paths there as locally. Absolute paths are rewritten to the mirror.
+  - stdin is `/dev/null`.
+  - The environment is the worker's own, plus any variables named with `--xd-env VAR` (repeatable), copied from
+    the coordinator.
+  - Before the command runs, the worker records every file in the mirror (path, size, mtime, inode).
+    Afterwards it lists the **new** files and the **changed** files, by path, and hashes them (xxh3-128).
+  - The coordinator pulls those files and publishes them at the matching real paths:
+    - A new file is published only if nothing exists at that path (no-replace).
+    - A changed input is replaced only if the source is unchanged since the push. This uses the E6 commit
+      protocol.
+    - Anything else is a conflict: the task fails, and the file stays in staging for inspection.
+  - A file the command **deletes** is reported but not deleted locally in v1. The exception is
+    `--xd-apply-deletes`, which removes the local file only when it is unchanged since the push.
+  - Writes outside the mirror (absolute output paths, `/tmp`, network calls) are not captured. The help text and
+    `--xd-dry-run` say so. `--xd-dry-run` lists the substituted commands and the host each would run on.
+- **E13.5: Output and exit status like fd.** *AC:*
+  - Each command's stdout and stderr are captured on the worker and sent with its result. The coordinator
+    prints them in one block when the task completes: stdout to stdout, stderr to stderr, never interleaved with
+    another task.
+  - xd prints nothing else on stdout. Its progress line goes to stderr, only when stderr is a terminal.
+  - The exit status is 1 if any command failed or any publication conflicted, 130 after an interrupt, and
+    otherwise 0.
+- **E13.6: `-jN` across two machines.** As the operator, I want `-jN` to mean what it means to fd, the total
+  number of commands at once.
+  *AC:*
+  - The default N is the sum of all workers' slots.
+  - When N is smaller, it is split across workers in proportion to their slots. The local worker is filled
+    first, so a small N behaves like plain fd.
+  - `--xd-hosts local=6,apollo=4` sets the split explicitly.
+  - `--xd-local-only` turns xd into exactly fd.
+  - The number of concurrent remote transfers counts separately from N.
+- **E13.7: `-X` batches.** *AC:* `-X` runs on the coordinator only, through fd, unchanged, because one command
+  needs all the files in one place. `--xd-batch-per-host` is a v2 idea.
+- **E13.8: Ctrl-C, resume and mismatches.** *AC:*
+  - xd runs as a run of the `exec` job, so it gets E7 behavior: one Ctrl-C drains (commands in flight finish and
+    their outputs come back), two abort, three exit.
+  - The run identity is the current directory, the fd arguments, the command template and the job file hash.
+  - Rerunning the same xd after an **interrupted** run skips files whose command already succeeded and whose input
+    is unchanged. It prints `resuming: 340 of 1,200 done` to stderr. `--xd-fresh` runs everything again.
+  - A run that **completed** reruns everything, as fd would.
+  - The command's program (argv[0]) is part of the E8 fingerprint: its resolved path on each host, plus
+    `--version` output when the program accepts it. A difference between hosts prompts as in E8.3.
+- **E13.9: Equivalence tests.** *AC:*
+  - A test suite runs the same fd arguments and command templates through `fd -x` and through `xd -x` with a
+    `localhost` ssh worker (E12.2). It compares the resulting directory trees (paths, sizes, contents), the
+    multiset of output blocks, and the exit status.
+  - Templates covered: `cp {} {.}.bak`, `sh -c 'tr a-z A-Z < {} > {.}.up'`, a command that fails for some
+    files, a command that modifies `{}` in place, and one that creates a file in `{//}`.
+
+### E10: Display, logs and the operator CLI
+
+- **E10.1: Live display.** As the operator, I want to see progress per machine.
+  *AC:* in-place ANSI redraw, as in czbtoavif's `draw`, with no alternate screen. Rows:
+  - The totals bar.
+  - Set bytes before and after, and the ratio.
+  - A row per worker: busy and total slots, pages per minute, and push/pull rates.
+  - A row per open unit: a page bar and its phase.
+  - The run state (Running, Draining or Aborting).
+  - Pending prompts.
+
+  When stdout is not a TTY, print a summary line every 10 s. The display never blocks the scheduler, because it
+  reads a snapshot.
+- **E10.2: Logs.** *AC:* `errors.log` per run, with the unit, page and message. A `tracing` log goes to
+  `~/.local/state/xdo/logs/<run>.log` at `info` (`-v` gives `debug`). Worker stderr is forwarded with a
+  `[apollo]` prefix.
+- **E10.3: Commands.** *AC:*
+  - `xdo run …`: starts or resumes a run.
+  - `xdo status [RUN]`: a snapshot from the ledger. It works while a run is active (read-only DB connection).
+  - `xdo runs`: lists runs.
+  - `xdo doctor [--worker NAME]`: tools, versions, fingerprints, diffs against the baseline, `xs-rs --version`
+    on each host, and a 1-file push and pull.
+  - `xdo clean RUN`: removes staging and scratch for a finished or abandoned run, after confirmation.
+
+### E11: Deploying the worker binary
+
+- **E11.1: Self-deploy.** As the operator, I want apollo to always run exactly the coordinator's xdo build.
+  *AC:*
+  - At session start the coordinator checks `<scratch>/bin/xdo-<git-rev>` on the worker. If it is missing, the
+    coordinator pushes its own executable there with xs-rs, marks it executable, and runs it.
+  - Linux workers get a `x86_64-unknown-linux-musl` build, so glibc differences cannot break it. Document the
+    build command.
+  - macOS workers (the Mac test remote) need an `aarch64-apple-darwin` build, and cross-compiling that from Linux
+    needs Apple's SDK. So the coordinator pushes the source tree at its own git revision to the Mac, runs
+    `cargo build --release` there (cargo is installed), and caches the result as `xdo-<git-rev>`.
+  - An xdo version mismatch therefore cannot happen by accident. E8 still checks it.
+  - The binary name collides with the Arch `xdo` package (an X11 window tool). Run it from the explicit path,
+    never through `PATH`.
+
+### E12: Test harness and acceptance
+
+- **E12.1: Fake tools.** *AC:* setting `XDO_TOOL_avifenc` (and likewise for each tool) to a path substitutes a
+  stub. Stubs sleep, fail, crash, hang or emit gray-ICC errors as directed by the input filename. Tests use these
+  stubs, never the real encoder, except in E12.3.
+- **E12.2: Two-host simulation.** *AC:* integration tests use an SSH worker at `localhost` with a separate scratch
+  root, so the full xs-rs path is exercised in CI (sshd plus the pinned xs-rs required). Manual two-host runs use
+  the Mac test remote (`mac` in `docs/xdo.example.toml`). Fault injection covers:
+  killing the worker, killing ssh, killing xs-rs mid-push and mid-pull, filling the disk (a small tmpfs), corrupting a
+  pulled file, changing the source mid-run, and changing the fingerprint mid-run.
+- **E12.3: Real acceptance (manual, before the full library).** *AC:*
+  - Copy 50 unconverted Dekai archives, including the largest available, to a scratch dataset. Run
+    `xdo run comics-avif --in-place` with both workers.
+  - Every archive verifies, and its member names and order match the source with the E2.2 renames.
+  - Both machines show utilization at or above 90% while open units have pending tasks.
+  - Then: Ctrl-C once (drain), resume, Ctrl-C twice (abort), resume, unplug apollo's cable for 60 s, resume.
+    The final result is identical to an uninterrupted run (same AVIF bytes per page per fingerprint group).
+  - Record the throughput against czbtoavif on the same set.
+
+---
+
+## 6. Implementation order
+
+**Status (2026-12-08):** step 1 is implemented, except for the manual host setup (E0.2, E0.3), which waits on the
+installs in `docs/hosts.md` and a pinned xs-rs (XDO-01). `scripts/check.sh` passes.
+
+1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
+   - The workspace and `scripts/check.sh`.
+   - `crates/xdo/src/config.rs` and `docs/xdo.example.toml`.
+   - `crates/xdo-ledger` (schema v1, typed states, leases, run identity, and a SIGKILL crash test).
+   - `xdo run comics-avif`, which records or resumes a run but converts nothing yet.
+   - `xdo runs`.
+2. **E2.1–E2.3** and **E2.5–E2.6** with local execution only (`execute` called in process). This replaces
+   czbtoavif on one host and proves the ZIP port against the reference.
+3. **E3 plus E4.1 (LocalTransport) plus E5**: a real local worker process with leases. **E7** goes in now, not
+   later, because every later piece must respect the drain and abort states.
+4. **E6** (commit intents) and **E1.3** (reconcile), with fault injection.
+5. **E4.2–E4.4** (XsRsTransport), after XDO-01 and XDO-02 land in xsyncv4, then **E11** (self-deploy) and
+   **E5.4**. XDO-03 and XDO-04 must pass before the full-library run.
+6. **E8**: mismatch detection and prompts.
+7. **E10**: the display and the remaining commands.
+8. **E9**: the command job, then **E13** (`xd`), which reuses its `exec` implementation.
+9. **E12.3**: real acceptance, then the full Dekai run.
+
+Do not start the full-library run until E7.3, E6.3 and E12.3 pass.
+
+## 7. Non-goals for v1
+
+- More than one job per run, or several concurrent runs sharing workers (§9).
+- Workers that cannot be reached by SSH from the coordinator, workers that start their own connections, and
+  automatic discovery.
+- Windows workers. macOS (arm64) is supported as a test worker; production runs are expected on Linux.
+- Chunked encoding of a single media file (§8).
+- A web UI.
+
+---
+
+## 8. v2 design note: chunked ffmpeg encoding
+
+**Goal:** use both machines on **one** long video, as av1an does. A slow AV1 preset on a single file leaves one
+machine idle under E9. The unit stays one source file, and the tasks become segments of it.
+
+### Pipeline
+
+1. **Probe (coordinator).** Run `ffprobe` to get streams, duration, frame rate (CFR or VFR), the keyframe list
+   (`-skip_frame nokey -show_entries frame=pts_time`), HDR side data and the source frame count
+   (`-count_packets`).
+2. **Choose split points.** Prefer scene cuts (`ffmpeg -vf "select='gt(scene,0.4)'"`, or the `av-scenechange`
+   crate) that are also source keyframes. Merge neighbors to reach 10–60 s chunks. With no scene detection, use
+   keyframes alone. Cutting only at keyframes means split points need no re-encode before the chunk encode.
+3. **Split (coordinator, cheap).** Run `ffmpeg -i src -map 0:v:0 -c copy -f segment -segment_times … chunk_%05d.mkv`.
+   This gives video-only, lossless segments. Verify that the sum of segment packet counts equals the source's.
+4. **Encode (workers, one task per chunk).** Use the same encoder argv for every chunk, and force a keyframe at
+   frame 0 (the default for a new encode). Use CRF or constant-quality modes only, because per-chunk bitrate
+   targets break global rate control. Two-pass is per chunk and allowed. Pass HDR mastering metadata explicitly
+   from the probe, because segments may lose it.
+5. **Audio and subtitles (one extra task).** Encode audio once over the full file, or copy it. Copy subtitles,
+   attachments and chapters at mux time.
+6. **Concatenate and mux (coordinator).** Use the concat demuxer with `-c copy` over the encoded chunks, then mux in
+   audio, subtitles, chapters and metadata from the source (`-map_metadata 0 -map_chapters 0`).
+7. **Verify.** The output frame count equals the source's. The duration differs by at most one frame. No
+   timestamps are non-monotonic (`ffprobe -show_packets` scan). Decode the first and last second of every chunk
+   boundary (`-ss` around each boundary, `-f null`). Then commit through E6.
+
+### Hazards to design for
+
+- **Open-GOP sources and B-frame reordering:** segments cut at a non-IDR keyframe can reference earlier frames.
+  Detect open GOPs at probe time and either cut only at IDR frames or decode-and-re-split with frame-accurate
+  `-ss`/`-frames:v` (slower, exact).
+- **VFR sources:** keep timestamps (`-fps_mode passthrough`) and check the timing at concat.
+- **Edit lists and a non-zero start time:** normalize at split time and restore the start offset at mux.
+- **Transport:** source chunks can be large. Push them as each is split, not all at once, and bound worker
+  scratch with the free-space reports from E9.2.
+- **Resume:** each encoded chunk is a task output in `done/`, exactly as with comics pages. A restart re-encodes
+  only missing chunks.
+- **Mismatch (E8):** calibration for video encoders is a 2-second built-in test clip encoded with the job's argv.
+  Mixing encoder builds inside one file is far more visible than in comics. Default E8.6 to "re-encode the
+  minority".
+
+### What carries over unchanged
+
+The ledger, leases, transport, commit protocol, Ctrl-C handling and mismatch handling all carry over. Chunked ffmpeg
+is a new `Job` implementation (`ffmpeg-chunked`) plus two coordinator-side steps (split and mux) that run in
+`plan` and `finalize`. No new infrastructure is needed.
+
+## 9. v2: several jobs (open, to be discussed)
+
+Not designed yet. Questions to settle with the owner:
+
+- **Sharing:** one coordinator process serving several runs, or several coordinators sharing workers through a
+  broker?
+- **Fairness:** priorities, weights, or strict FIFO between jobs? Can a short ffmpeg job preempt the comics run?
+- **Capacity:** per-job slot limits (for example, ffmpeg 1 slot = 8 threads versus avifenc 1 slot = 1 thread),
+  which means slots need a weight.
+- **Persistence:** a queue file or table of pending runs; `xdo queue add | ls | rm | reorder`.
+- **Ctrl-C:** does one Ctrl-C drain everything, or only the foreground job? Is there a daemon mode with
+  `xdo ctl drain`?
+- **Mismatch prompts:** if two jobs need different tool sets, do the baselines become per job?
+
+The v1 schema already keys everything by `run_id`, so these questions can be answered without a migration that
+rewrites v1 data.

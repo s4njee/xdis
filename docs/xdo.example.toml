@@ -1,0 +1,30 @@
+# Example ~/.config/xdo/xdo.toml (plan.md E0.4). Copy it there and adjust.
+# Without a config file, xdo uses one local worker with automatic slots.
+
+[coordinator]
+# The pinned xs-rs build on this host (../xsyncv4/plan-xdo.md, XDO-01).
+xs_rs_path = "/home/sanjee/.local/bin/xs-rs"
+# fd, for `xd` (plan.md E13). Omit to use fd from PATH.
+fd_path = "/usr/bin/fd"
+
+[[worker]]
+name = "local"
+kind = "local"
+# Omit slots for automatic: the CPU count minus two, leaving room for packing and verification.
+slots = 30
+
+# The test remote: an M1 Max MacBook Pro (macOS, arm64, 10 cores). See docs/hosts.md.
+[[worker]]
+name = "mac"
+kind = "ssh"
+host = "192.168.2.1"          # an address or an ~/.ssh/config alias
+# Omit slots for automatic: the CPU count the worker reports.
+scratch = "~/.cache/xdo"      # absolute, or ~/ on the worker host
+xs_rs_path = "~/.local/bin/xs-rs"
+
+# The production remote, once it is reachable again.
+# [[worker]]
+# name = "apollo"
+# kind = "ssh"
+# host = "192.168.1.115"
+# slots = 24
