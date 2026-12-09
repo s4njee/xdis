@@ -15,7 +15,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -76,6 +76,8 @@ const READY_AHEAD: usize = 2;
 /// them at once on spinning disks (or during a scrub) only adds seeks, and starves the pushes.
 const PLANS_MAX: usize = 3;
 const PACKS_MAX: usize = 3;
+/// Packed archives copied from staging into the library at once, when staging is on another disk.
+const WRITES_MAX: usize = 2;
 /// Most tasks in one push or pull (E4.3).
 const BATCH_MAX: usize = 32;
 /// Pushes, and separately pulls, in flight at once per ssh worker (E4.3).
@@ -592,6 +594,30 @@ struct PackJob {
     smaller_only: bool,
     /// In place: the part takes the source's permissions before it is made durable.
     permissions_from: Option<PathBuf>,
+    /// With staging on another disk: the archive is packed, verified and hashed here, then
+    /// copied to `part` in one sequential write (checked against the hash as it is copied).
+    build: Option<PathBuf>,
+    writes: Gate,
+}
+
+/// Copies `from` to `to` (replacing it), and returns the size and xxh3-128 of what was written.
+fn copy_hashed(from: &Path, to: &Path) -> io::Result<(u64, String)> {
+    let mut src = File::open(from)?;
+    let mut dst = File::create(to)?;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = vec![0u8; 4 << 20];
+    let mut size = 0;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    dst.flush()?;
+    Ok((size, format!("{:032x}", hasher.digest128())))
 }
 
 /// E6.1 step 1, on the pack thread: the part gets the source's permissions (in place) and is
@@ -670,21 +696,38 @@ fn pack_unit(job: &PackJob) -> Result<Packed, String> {
         create_output_dirs(dir, root)?;
     }
     remove_file(&job.part).map_err(|e| format!("remove stale {}: {e}", job.part.display()))?;
-    let packed = xdis_zip::pack(&job.src, &plan, |n| avif_for[&n].clone(), &job.part)
-        .and_then(|size| xdis_zip::verify(&job.part, plan.member_count, &expected).map(|()| size));
+    let target = job.build.as_deref().unwrap_or(&job.part);
+    remove_file(target).map_err(|e| format!("remove stale {}: {e}", target.display()))?;
+    let packed = xdis_zip::pack(&job.src, &plan, |n| avif_for[&n].clone(), target)
+        .and_then(|size| xdis_zip::verify(target, plan.member_count, &expected).map(|()| size));
     let size = match packed {
         Ok(size) => size,
         Err(e) => {
-            let _ = remove_file(&job.part);
+            let _ = remove_file(target);
             return Err(format!("pack: {e}"));
         }
     };
     if job.smaller_only && size >= job.stamp.size {
-        let _ = remove_file(&job.part);
+        let _ = remove_file(target);
         return Ok(Packed::NotSmaller);
     }
-    let (_, xxh3) =
-        xdis_zip::hash_file(&job.part).map_err(|e| format!("hash {}: {e}", job.part.display()))?;
+    let (_, xxh3) = xdis_zip::hash_file(target).map_err(|e| format!("hash {}: {e}", target.display()))?;
+    if let Some(build) = &job.build {
+        // One sequential write into the library, checked as it goes.
+        let copied = job.writes.run(|| copy_hashed(build, &job.part));
+        let _ = remove_file(build);
+        match copied {
+            Ok((n, h)) if n == size && h == xxh3 => {}
+            Ok(_) => {
+                let _ = remove_file(&job.part);
+                return Err("the copy into the library does not match the packed archive".into());
+            }
+            Err(e) => {
+                let _ = remove_file(&job.part);
+                return Err(format!("copy into the library: {e}"));
+            }
+        }
+    }
     make_durable(&job.part, job.permissions_from.as_deref())?;
     Ok(Packed::Part { size, xxh3 })
 }
@@ -1039,6 +1082,7 @@ struct Driver<'a, W: Write> {
     /// Turns for planning and packing threads.
     plans: Gate,
     packs: Gate,
+    writes: Gate,
 }
 
 /// Runs (or resumes) `run` to the end. The caller holds the run lock, and installed `signals`
@@ -1154,6 +1198,7 @@ pub fn run(
         settles: Meter::new(Duration::from_secs(600)),
         plans: Gate::new(PLANS_MAX),
         packs: Gate::new(PACKS_MAX),
+        writes: Gate::new(WRITES_MAX),
     };
     driver.reconcile(&discovered.candidates)?;
     driver.known_failures(&discovered.candidates)?;
@@ -2832,6 +2877,12 @@ impl<W: Write> Driver<'_, W> {
             }),
             smaller_only: self.opts.smaller_only,
             permissions_from: unit.dst.is_none().then(|| unit.record.path.clone()),
+            build: self
+                .opts
+                .staging
+                .is_some()
+                .then(|| self.layout.unit_dir(id).join("packed.zip")),
+            writes: self.writes.clone(),
         };
         let gate = self.packs.clone();
         spawn_unit_work(
@@ -3269,6 +3320,19 @@ pub fn summary_text(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_into_the_library_is_hashed_as_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("packed.zip"), dir.path().join("lib.part"));
+        let data: Vec<u8> = (0..(9u32 << 20)).map(|i| (i % 251) as u8).collect();
+        fs::write(&from, &data).unwrap();
+        fs::write(&to, b"stale").unwrap();
+        let (size, xxh3) = copy_hashed(&from, &to).unwrap();
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(fs::read(&to).unwrap(), data);
+        assert_eq!((size, xxh3), xdis_zip::hash_file(&from).unwrap());
+    }
 
     #[test]
     fn a_gate_lets_in_at_most_its_number() {
