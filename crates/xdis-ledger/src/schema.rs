@@ -6,7 +6,24 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{Error, Result};
 
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+
+/// Version 4: what `ffprobe` found in each video source (backlog-ffmpeg.md F1.1), shared by all
+/// runs and jobs. A row is valid only while the file's stat columns and the probe's own version
+/// still match, so a changed file or a newer probe shape is probed again.
+const V4: &str = r#"
+CREATE TABLE probes (
+    path       BLOB PRIMARY KEY,
+    size       INTEGER NOT NULL,
+    mtime_ns   INTEGER NOT NULL,
+    dev        INTEGER NOT NULL,
+    ino        INTEGER NOT NULL,
+    ctime_ns   INTEGER NOT NULL,
+    version    INTEGER NOT NULL,
+    probe_json TEXT NOT NULL,
+    probed_at  INTEGER NOT NULL
+) STRICT;
+"#;
 
 /// Version 3: archives a job could not convert, shared by all runs (plan.md step 10). A run skips
 /// a file listed here while its size and mtime still match, so neither a resume nor a new run

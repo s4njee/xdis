@@ -1,5 +1,5 @@
 //! The `xdis` command line (plan.md E10.3): `run comics-avif`, `runs`, `status`, `view`, `doctor`
-//! and `clean`.
+//! and `clean`; and for video sources, `probe` and `plan --explain` (backlog-ffmpeg.md F1).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -90,6 +90,10 @@ enum Command {
         #[arg(long)]
         abandon: bool,
     },
+    /// Probe video sources with ffprobe once, and keep what it finds in the ledger
+    Probe(ProbeArgs),
+    /// Show how video sources would be split into chunks for encoding, and why
+    Plan(PlanArgs),
     /// Run tasks for a coordinator over stdin and stdout (started by xdis itself)
     #[command(hide = true)]
     Worker(WorkerCmd),
@@ -115,6 +119,40 @@ struct WorkerCmd {
     /// A tool the job needs, for the fingerprint (exec jobs); repeatable
     #[arg(long = "tool", value_name = "NAME")]
     tools: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ProbeArgs {
+    /// Video files, or directories searched recursively for them
+    #[arg(required = true, value_name = "PATH")]
+    paths: Vec<PathBuf>,
+    /// Probe again even where the ledger has a probe of the unchanged file
+    #[arg(long)]
+    refresh: bool,
+    /// Files probed at once (each read is a whole file, so this is mostly disk bandwidth)
+    #[arg(short = 'j', long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=64))]
+    jobs: u16,
+    /// The ffprobe to run
+    #[arg(long, default_value = "ffprobe", value_name = "PATH")]
+    ffprobe: PathBuf,
+    /// One JSON object a line instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct PlanArgs {
+    /// Print each file's split and the reasons for it (the only mode until chunked jobs run)
+    #[arg(long, required = true)]
+    explain: bool,
+    /// auto, whole, keyframes or scenes (scenes falls back to keyframes until scene detection)
+    #[arg(long, default_value = "auto", value_name = "METHOD")]
+    method: xdis_media::Requested,
+    /// Seconds a chunk aims for; the shortest is a third of it, the longest twice it
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(5..=120), value_name = "SECS")]
+    chunk: u16,
+    #[command(flatten)]
+    probe: ProbeArgs,
 }
 
 #[derive(Debug, Args)]
@@ -256,6 +294,18 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::View { file } => view(&db, file),
         Command::Doctor { workers } => doctor(&config, &db, &workers),
         Command::Clean { run, yes, abandon } => clean(&config, &db, &run, yes, abandon),
+        Command::Probe(args) => {
+            let mut ledger = Ledger::open(&db)?;
+            let failed = crate::media::probe_cmd(&mut ledger, &probe_request(&args), args.json)?;
+            Ok(if failed > 0 { exit::FAILED } else { exit::OK })
+        }
+        Command::Plan(args) => {
+            let mut ledger = Ledger::open(&db)?;
+            let settings = xdis_media::SplitSettings::with_target(args.method, f64::from(args.chunk));
+            let failed =
+                crate::media::plan_cmd(&mut ledger, &probe_request(&args.probe), &settings, args.probe.json)?;
+            Ok(if failed > 0 { exit::FAILED } else { exit::OK })
+        }
         Command::Worker(_) => unreachable!("handled above"),
     }
 }
@@ -560,6 +610,15 @@ fn pick_run<'a>(summaries: &'a [RunSummary], id: Option<&str>) -> anyhow::Result
 }
 
 /// The folder that holds a run's `.xdis/`.
+fn probe_request(args: &ProbeArgs) -> crate::media::ProbeRequest {
+    crate::media::ProbeRequest {
+        paths: args.paths.clone(),
+        ffprobe: args.ffprobe.clone(),
+        refresh: args.refresh,
+        jobs: usize::from(args.jobs),
+    }
+}
+
 fn run_root(run: &RunRecord) -> PathBuf {
     if run.input.is_dir() || !is_archive(&run.input) {
         run.input.clone()

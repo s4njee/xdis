@@ -4,6 +4,7 @@ members = [
     "crates/xdis-proto",
     "crates/xdis-ledger",
     "crates/xdis-jobs",
+    "crates/xdis-media",
     "crates/xdis-zip",
     "crates/xdis-transport",
     "crates/xdis",

@@ -17,6 +17,7 @@ signal-hook = "0.4"
 thiserror = "2.0.21"
 toml = "1.2.3"
 xdis-jobs = { version = "0.1.0", path = "../xdis-jobs" }
+xdis-media = { version = "0.1.0", path = "../xdis-media" }
 xdis-ledger = { version = "0.1.0", path = "../xdis-ledger" }
 xdis-proto = { version = "0.1.0", path = "../xdis-proto" }
 xdis-transport = { version = "0.1.0", path = "../xdis-transport" }

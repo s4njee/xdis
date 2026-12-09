@@ -1436,6 +1436,7 @@ dependencies = [
  "toml",
  "xdis-jobs",
  "xdis-ledger",
+ "xdis-media",
  "xdis-proto",
  "xdis-transport",
  "xdis-zip",
@@ -1465,6 +1466,15 @@ dependencies = [
  "tempfile",
  "thiserror",
  "xxhash-rust",
+]
+
+[[package]]
+name = "xdis-media"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

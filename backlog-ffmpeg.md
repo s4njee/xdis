@@ -91,6 +91,17 @@ The network caps what can move:
 
   It records why, and `xdis plan --explain FILE` prints the choice and the predicted chunk count.
 
+**Built (2026-12-09):**
+- The `xdis-media` crate holds the probe and the planner.
+- The ledger's `probes` table (schema V4) keeps each probe, keyed by file stamp and probe version.
+- The commands are `xdis probe PATH…` and `xdis plan --explain [--method] [--chunk SECS] PATH…`.
+
+Open GOPs are found from packet order alone: a keyframe is open when a later packet in its GOP has an earlier
+pts. A sample of the Criterion folder (1080p, 2.4 TiB, 267 films, nearly all H.264) shows why this matters:
+- **x264 encodes:** every GOP is closed, with a keyframe about every 10 s.
+- **Blu-ray remuxes:** a keyframe every 1 s, but about 9 in 10 are open. Only the closed ones, about every 8 s,
+  are cut points.
+
 ## F2. Splitting a video into chunks (L)
 
 - **F2.1: Keyframe chunks, stream-copied.** As the operator, I want the cheapest correct split.

@@ -11,6 +11,7 @@ pub mod guard;
 pub mod host;
 pub mod job;
 pub mod keys;
+pub mod media;
 pub mod paths;
 pub mod remote;
 pub mod session;

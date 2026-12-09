@@ -12,6 +12,7 @@
 mod failures;
 mod fingerprints;
 mod intents;
+mod probes;
 mod runs;
 mod schema;
 mod sessions;
