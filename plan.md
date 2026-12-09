@@ -1154,6 +1154,28 @@ Step 10 notes (2026-12-08, the full Dekai run):
     `errors.log`: 51 archives, after a backup to `~/.local/state/xdis/xdis-before-restore-20261208.db`.
     The next start reported "51 files failed before and are left alone", and the record then held
     95, all hashed.
+- Pages the encoders would refuse now fail their archive at planning (asked 2026-12-08, after
+  "Black Bird" failed on page 3,815 and left apollo with 1-3 encoders for 25 s):
+  - `crates/xdis-zip/src/check.rs` follows each page's JPEG markers or PNG chunks as it is
+    extracted, which reads every page anyway, so it costs no extra reads. The first refused page
+    fails the archive before any task is sent, with its page number and the reason.
+  - It refuses only what the run's `errors.log` showed, matched to the encoder's own message:
+    - not a JPEG or PNG at all, such as a GIF or BMP named `.jpg` ("Unrecognized file format");
+    - a CMYK (4-component) JPEG ("Unsupported color conversion request"). Their ICC profiles
+      run to 9-12 APP2 segments, so the markers are followed as a stream rather than read from a
+      fixed head;
+    - a second SOI before EOI, a JPEG cut short with another started ("two SOI markers");
+    - a PNG whose first chunk is not IHDR ("iCCP: missing IHDR"), or that ends before IEND
+      ("Read Error");
+    - a page over libavif's default decode limits (32,768 a side, 16384x16384 pixels), which
+      avifenc encodes but avifdec refuses when the result is verified ("BMFF parsing failed").
+  - Checked against the run: of the 46 recorded failures that reached an encoder, 41 are now
+    refused at planning, each for the reason the encoder gave. The other 5 need the page decoded:
+    damaged PNG data ("bad adaptive filter value", "invalid distance too far back") and XMP that
+    avifenc cannot parse. All 30 pending archives sampled at random pass, with no false positives.
+  - Tests: the checker's unit tests, `a_page_the_encoders_would_refuse_fails_extraction`, and
+    `an_unreadable_page_fails_its_archive_before_any_encoding`. The test pages now carry a
+    minimal JPEG header.
 
 1. **E0** (skeleton, prerequisites, config) and **E1.1–E1.2** (ledger). *Done in code:*
    - The workspace and `scripts/check.sh`.

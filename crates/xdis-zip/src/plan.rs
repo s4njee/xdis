@@ -2,12 +2,13 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
+use crate::check::PageCheck;
 use crate::names::{casefold, member_key, suffix, with_suffix};
 use crate::png::is_animated;
 use crate::{Error, Result};
@@ -194,9 +195,27 @@ pub fn plan(path: &Path) -> Result<ArchivePlan> {
     })
 }
 
+/// Passes a page's bytes to its file and to the header checks.
+struct Watched<'a> {
+    out: &'a mut File,
+    check: &'a mut PageCheck,
+}
+
+impl Write for Watched<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.out.write(buf)?;
+        self.check.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// Writes the planned pages into `tasks_dir/<idx>/pages/<n>.<ext>` in chunks of `chunk_pages`,
 /// with each chunk's `task.json`, and returns the chunks. Members are streamed, and their CRCs are
-/// checked as they are read.
+/// checked as they are read. Each page's headers are checked on the way (`check.rs`): the first
+/// page the encoders would refuse fails the archive here, before any of it is encoded.
 pub fn extract_chunks(
     path: &Path,
     plan: &ArchivePlan,
@@ -228,7 +247,18 @@ pub fn extract_chunks(
             let out_path: PathBuf = pages_dir.join(page.input_file_name());
             let mut out =
                 File::create(&out_path).map_err(Error::io(format!("create {}", out_path.display())))?;
-            io::copy(&mut member, &mut out).map_err(Error::io(format!("extract {:?}", page.name)))?;
+            let mut check = PageCheck::default();
+            io::copy(
+                &mut member,
+                &mut Watched {
+                    out: &mut out,
+                    check: &mut check,
+                },
+            )
+            .map_err(Error::io(format!("extract {:?}", page.name)))?;
+            check
+                .verdict()
+                .map_err(|why| Error::BadPage(format!("Page {} {}: {why}", page.n + 1, page.name)))?;
         }
         let chunk = ChunkSpec {
             idx: idx as u32,
@@ -245,6 +275,7 @@ pub fn extract_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check::tests::jpeg;
     use crate::testutil::{animated_png, still_png, write_zip};
     use zip::CompressionMethod::{Deflated, Stored};
 
@@ -367,7 +398,12 @@ mod tests {
         let path = dir.path().join("a.cbz");
         let still = still_png();
         let members: Vec<(String, Vec<u8>)> = (0..5)
-            .map(|i| (format!("{i:03}.jpg"), format!("page{i}").into_bytes()))
+            .map(|i| {
+                (
+                    format!("{i:03}.jpg"),
+                    jpeg(8, 8, 3, format!("page{i}").as_bytes()),
+                )
+            })
             .collect();
         let mut spec: Vec<(&str, &[u8], zip::CompressionMethod)> = members
             .iter()
@@ -381,10 +417,32 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].pages.len(), 4);
         assert_eq!(chunks[1].pages.iter().map(|p| p.n).collect::<Vec<_>>(), [4, 5]);
-        assert_eq!(std::fs::read(tasks.join("0/pages/2.jpg")).unwrap(), b"page2");
+        assert_eq!(std::fs::read(tasks.join("0/pages/2.jpg")).unwrap(), members[2].1);
         assert_eq!(std::fs::read(tasks.join("1/pages/5.png")).unwrap(), still);
         let json: ChunkSpec =
             serde_json::from_slice(&std::fs::read(tasks.join("1/task.json")).unwrap()).unwrap();
         assert_eq!(json, chunks[1]);
+    }
+
+    #[test]
+    fn a_page_the_encoders_would_refuse_fails_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.cbz");
+        let good = jpeg(8, 8, 3, b"good");
+        let cmyk = jpeg(8, 8, 4, b"cmyk");
+        write_zip(
+            &path,
+            &[
+                ("001.jpg", &good, Deflated),
+                ("002.jpg", &cmyk, Deflated),
+                ("003.jpg", &good, Deflated),
+            ],
+        );
+        let plan = plan(&path).unwrap();
+        let err = extract_chunks(&path, &plan, 2, &dir.path().join("tasks")).unwrap_err();
+        assert!(
+            matches!(&err, Error::BadPage(m) if m.starts_with("Page 2 002.jpg: a CMYK JPEG")),
+            "{err}"
+        );
     }
 }

@@ -9,6 +9,7 @@
 //! 5. [`pack`] writes the new archive: AVIF pages STORED under their targets, every other member
 //!    raw-copied unchanged. [`verify`] then re-reads the whole result.
 
+mod check;
 mod names;
 mod pack;
 mod plan;
@@ -30,6 +31,9 @@ pub enum Error {
     DuplicateMember(String),
     #[error("{0}")]
     BrokenPng(String),
+    /// A page the encoders would refuse, found from its headers while it is extracted.
+    #[error("{0}")]
+    BadPage(String),
     #[error("the source archive changed during processing: {0}")]
     SourceChanged(String),
     #[error("the packed archive failed verification: {0}")]

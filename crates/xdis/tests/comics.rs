@@ -139,6 +139,19 @@ fn png() -> Vec<u8> {
     out
 }
 
+/// A page with a minimal JPEG header (8x8, three components) around `body`, so it passes the
+/// header checks at planning; the fake encoder copies it whole.
+fn jpg(body: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0, 8, 0, 8, 3];
+    for c in 1..=3 {
+        out.extend([c, 0x11, 0]);
+    }
+    out.extend([0xFF, 0xDA, 0, 2]);
+    out.extend(body);
+    out.extend([0xFF, 0xD9]);
+    out
+}
+
 fn write_zip(path: &Path, members: &[(&str, &[u8], CompressionMethod)]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut w = ZipWriter::new(std::fs::File::create(path).unwrap());
@@ -173,7 +186,7 @@ fn members(path: &Path) -> Vec<(String, Vec<u8>)> {
 fn book(path: &Path, pages: usize) {
     let png = png();
     let jpegs: Vec<Vec<u8>> = (0..pages)
-        .map(|i| format!("jpeg page {i}").into_bytes())
+        .map(|i| jpg(format!("jpeg page {i}").as_bytes()))
         .collect();
     let names: Vec<String> = (0..pages).map(|i| format!("ch/{:03}.jpg", i + 1)).collect();
     let mut list: Vec<(&str, &[u8], CompressionMethod)> = vec![("ch/", b"", CompressionMethod::Stored)];
@@ -252,7 +265,10 @@ fn in_place_converts_every_page_and_keeps_the_rest() {
             "cover.avif"
         ]
     );
-    assert_eq!(converted[1].1, b"AVIF:jpeg page 0");
+    assert_eq!(
+        converted[1].1,
+        [b"AVIF:".as_slice(), &jpg(b"jpeg page 0")].concat()
+    );
     assert_eq!(converted[6].1, b"<ComicInfo/>");
     assert_eq!(converted[7].1, [b"AVIF:".as_slice(), &png()].concat());
     let mode = std::fs::metadata(env.lib().join("a/Book One.cbz"))
@@ -281,9 +297,9 @@ fn a_failed_page_keeps_the_original_and_is_not_encoded_again() {
     write_zip(
         &path,
         &[
-            ("001.jpg", b"good", CompressionMethod::Stored),
-            ("002.jpg", b"BADPAGE", CompressionMethod::Stored),
-            ("003.jpg", b"good too", CompressionMethod::Stored),
+            ("001.jpg", &jpg(b"good")[..], CompressionMethod::Stored),
+            ("002.jpg", &jpg(b"BADPAGE")[..], CompressionMethod::Stored),
+            ("003.jpg", &jpg(b"good too")[..], CompressionMethod::Stored),
         ],
     );
     book(&env.lib().join("Good.cbz"), 3);
@@ -1296,7 +1312,7 @@ fn an_accepted_worker_is_remembered_for_the_run() {
     // A broken book keeps the run active, so the rerun resumes it.
     write_zip(
         &env.lib().join("Broken.cbz"),
-        &[("001.jpg", b"BADPAGE", CompressionMethod::Stored)],
+        &[("001.jpg", &jpg(b"BADPAGE")[..], CompressionMethod::Stored)],
     );
     let log = env.path().join("encodes.log");
     let log_s = log.to_str().unwrap();
@@ -1558,7 +1574,7 @@ fn status_reports_a_run_while_it_runs_and_after() {
     }
     write_zip(
         &env.lib().join("Broken.cbz"),
-        &[("001.jpg", b"BADPAGE", CompressionMethod::Stored)],
+        &[("001.jpg", &jpg(b"BADPAGE")[..], CompressionMethod::Stored)],
     );
     let log = env.path().join("encodes.log");
     let vars = [
@@ -1617,7 +1633,7 @@ fn clean_removes_staging_and_scratch_of_an_abandoned_run() {
     }
     write_zip(
         &env.lib().join("Broken.cbz"),
-        &[("001.jpg", b"BADPAGE", CompressionMethod::Stored)],
+        &[("001.jpg", &jpg(b"BADPAGE")[..], CompressionMethod::Stored)],
     );
     let (k, v) = ssh_vars(&env);
     let out = env.xdis(
@@ -2621,8 +2637,8 @@ fn a_changed_file_is_no_longer_a_known_failure() {
     write_zip(
         &path,
         &[
-            ("001.jpg", b"good", CompressionMethod::Stored),
-            ("002.jpg", b"BADPAGE", CompressionMethod::Stored),
+            ("001.jpg", &jpg(b"good")[..], CompressionMethod::Stored),
+            ("002.jpg", &jpg(b"BADPAGE")[..], CompressionMethod::Stored),
         ],
     );
     let args = ["run", "comics-avif", "library", "--in-place"];
@@ -2640,4 +2656,35 @@ fn a_changed_file_is_no_longer_a_known_failure() {
         stdout(&env.xdis(&["failures"], &[])).trim(),
         "No failures recorded."
     );
+}
+
+/// A page the encoders would refuse (here a GIF named `.jpg`) fails its archive at planning: none
+/// of it is encoded, the original is kept, and the failure is recorded like any other.
+#[test]
+fn an_unreadable_page_fails_its_archive_before_any_encoding() {
+    let env = Env::new();
+    let path = env.lib().join("Gif.cbz");
+    write_zip(
+        &path,
+        &[
+            ("001.jpg", &jpg(b"good")[..], CompressionMethod::Stored),
+            ("002.jpg", b"GIF89a not a jpeg", CompressionMethod::Stored),
+        ],
+    );
+    let original = std::fs::read(&path).unwrap();
+    let log_path = env.path().join("encodes.log");
+    let out = env.xdis(
+        &["run", "comics-avif", "library", "--in-place"],
+        &[("XDIS_FAKE_LOG", log_path.to_str().unwrap())],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("Page 2 002.jpg: not a JPEG or PNG (it is a GIF)"),
+        "{err}"
+    );
+    assert_eq!(encodes(&log_path), 0, "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let listed = stdout(&env.xdis(&["failures", "--tsv"], &[]));
+    assert!(listed.contains("it is a GIF"), "{listed}");
 }
