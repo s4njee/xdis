@@ -82,14 +82,18 @@ The coordinator is the only process that reads or writes the library. Workers on
 own scratch directory. Between them:
 
 1. **Opening units.** Archives are opened (planned, and their pages extracted into task
-   directories) only while the encoders could use more work: about two tasks per slot, and never more
-   than `--open-units` archives at once. Staging stays bounded however large the library is.
+   directories) ahead of the encoders: until there is enough work to fill every worker's queue plus
+   two more tasks per slot, and never more than `--open-units` archives at once. Planning reads whole
+   archives from the library's disks, so it runs well ahead. Staging stays bounded however large the
+   library is.
 2. **Handing out tasks.** Tasks go out earliest unit first, so the oldest open archive finishes, and
    is published, first. Work is pulled by free slots, not pushed by a fixed split. A fast machine
    simply takes more tasks, and a machine that joins late or comes back from a reboot starts taking
-   work at once.
-3. **Prefetching.** Each remote worker keeps about 1.5 × its slots of tasks pushed or queued, so its
-   encoders never wait on the network. Ready tasks are batched, up to 32 per transfer, with at most
+   work at once. When tasks are scarce, remote workers are filled to their slots first, since a push
+   takes seconds and the local worker can start a task at once.
+3. **Prefetching.** Each remote worker keeps a queue on its own disk: 3 × its slots of tasks pushed
+   or queued (24 running and 48 waiting on a 24-slot machine), so its encoders never wait for the
+   network or for the next archive to be planned. A task's deadline starts when it starts running. Ready tasks are batched, up to 32 per transfer, with at most
    two pushes and two pulls in flight per worker.
 4. **Leases.** Every task a worker holds is a lease: task, session and epoch. Workers heartbeat
    every 5 s. A worker that misses three heartbeats, or whose channel closes, loses its leases, and

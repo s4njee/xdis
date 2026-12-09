@@ -872,7 +872,7 @@ Step 8 notes (E9):
     `<worker>: waiting for scratch space: …` once. The estimate is the last reported free space minus the
     pushes started since that heartbeat.
   - A whole-file job (command, xd) keeps at most `slots` files of 1 GB or more in a worker's scratch. Smaller
-    files keep the 1.5 × slots prefetch.
+    files keep the 3 × slots prefetch (1.5 × until 2026-12-08).
   - A push whose largest file is 1 GB or more runs xs-rs with `-j8` (xs-rs splits one large file across
     streams).
   - Tested: the protocol fields, the stream count, and a run that waits on a full worker until the test makes
@@ -1016,7 +1016,7 @@ Step 10 notes (2026-12-08, the full Dekai run):
 
   ```
   target/release/xdis run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
-      --open-units 16 --accept-mismatch 0eddef2d3c849622 --accept-mismatch 84f635a19a32477f
+      --open-units 32 --accept-mismatch 774dacf2568d10f8 --accept-mismatch 0c582d8971e350ff
   ```
 
   - `xdis doctor` shows apollo's fingerprint differing only in version strings (dav1d, aom and
@@ -1130,6 +1130,35 @@ Step 10 notes (2026-12-08, the full Dekai run):
     scrubbing `tank`) before anything could be sent. That left both machines idle for 15-45 s, twice
     in 4 minutes.
   - With `--open-units 16`, planning keeps ahead, and both machines stay full (apollo 24/24 at 99%).
+- A queue on apollo's disk (asked 2026-12-08: "between comics it seems there is a lot of lag before
+  apollo works. can we buffer a queue of things to encode in a cache on apollo so it never idles"):
+  - Sampled every 3 s for 2 minutes at `--open-units 16`, apollo dropped to 0 encoders for about
+    20 s at a time, and the local encoders fell to 2-6 at the same moments. The coordinator had run
+    out of planned tasks while the next archives were read from the scrubbing tank. The few tasks
+    that appeared went to the local worker first, so apollo emptied before it did.
+  - Each ssh worker now keeps 3 × its slots pushed or queued (`REMOTE_DEPTH`; was 1.5 ×). On
+    apollo that is 24 running and 48 waiting in `~/.cache/xdis`. The scratch-space limit still
+    applies.
+  - Archives open until the work queued, in flight and being planned covers every worker's full
+    queue plus 2 × all slots (`READY_AHEAD`; was 2 × slots in all, in flight included). Here that
+    is 14 + 72 + 76 = 162 tasks.
+  - When tasks are scarce, ssh workers are filled to their slots first, then the local worker, then
+    the ssh workers' queues.
+  - A task's deadline (120 s a page) restarts when the worker starts it, since it may wait in the
+    queue first.
+  - The run was restarted at 619c6fc with `--open-units 32` (16 bound while most open archives were
+    still being planned), accepting 774dacf2568d10f8 (local) and 0c582d8971e350ff (apollo).
+  - After the restart both machines starved for about 5 minutes. The resume re-checks staging and
+    plans up to 32 archives at once, and the run's staging (`.xdo`, 6.3 GB) is on tank, which the
+    scrub keeps at 99% busy. The coordinator's loop was in disk wait, and pushes to apollo ran at
+    7 MiB/s. From then on apollo held 22-24 encoders and the local worker 13-14.
+  - Found on the way, not changed:
+    - apollo's KDE indexer, `baloo_file_extractor`, had written 10.5 TB since boot, most likely
+      indexing the scratch churn in `~/.cache/xdis`. Excluding that folder (or turning Baloo off)
+      on apollo is the user's call.
+    - Staging on a fast local disk instead of beside the library would take most of xdis's I/O
+      off tank: planning would read each archive once, packing would write the result once, and
+      the extraction, pushes and packing reads would not touch tank.
 - Failures are final, and recorded by hash (asked 2026-12-08: "if there are failures, i want it
   hashed and marked somewhere to be processed at a later time", and "Ctrl-C and restarting shouldnt
   try reencoding failures"):
