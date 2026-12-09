@@ -1,5 +1,5 @@
-//! The `xdis` command line (plan.md E10.3): `run comics-avif`, `runs`, `status`, `doctor` and
-//! `clean`.
+//! The `xdis` command line (plan.md E10.3): `run comics-avif`, `runs`, `status`, `view`, `doctor`
+//! and `clean`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,13 @@ enum Command {
     Runs,
     /// Show a run's progress from the ledger, also while it runs [default: the newest active run]
     Status { run: Option<String> },
+    /// Show the running coordinator's full-screen view, at this terminal's size, from the frame it
+    /// writes once a second: on another screen, or from another machine with `ssh -t host xdis view`
+    View {
+        /// The frame file [default: live.json beside the ledger]
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
     /// List the files that failed, with their xxh3, kept for processing later (runs skip them)
     Failures {
         /// Only this job's failures, such as comics-avif [default: every job]
@@ -246,6 +253,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Runs => runs(&db),
         Command::Failures { job, tsv } => failures(&db, job.as_deref(), tsv),
         Command::Status { run } => status(&db, run.as_deref()),
+        Command::View { file } => view(&db, file),
         Command::Doctor { workers } => doctor(&config, &db, &workers),
         Command::Clean { run, yes, abandon } => clean(&config, &db, &run, yes, abandon),
         Command::Worker(_) => unreachable!("handled above"),
@@ -560,6 +568,78 @@ fn run_root(run: &RunRecord) -> PathBuf {
             .parent()
             .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
     }
+}
+
+/// Draws the coordinator's published frames until Ctrl-C, or the ssh connection ends. A frame
+/// older than [`VIEW_STALE_MS`] means the run stopped: the view says so, and keeps the last frame.
+fn view(db: &Path, file: Option<PathBuf>) -> anyhow::Result<u8> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::display::{LiveFrame, Snapshot};
+
+    const VIEW_STALE_MS: i64 = 10_000;
+    let path = file.unwrap_or_else(|| {
+        db.parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+            .join(crate::display::LIVE_FILE)
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ] {
+        signal_hook::flag::register(sig, Arc::clone(&stop)).context("handle Ctrl-C")?;
+    }
+    let style = crate::view::Style::detect();
+    let mut tui = crate::tui::Tui::new(true);
+    let mut err = std::io::stderr();
+    let mut last: Option<LiveFrame> = None;
+    while !stop.load(Ordering::SeqCst) {
+        if let Some(frame) = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<LiveFrame>(&b).ok())
+        {
+            last = Some(frame);
+        }
+        let (mut snapshot, log) = match &last {
+            Some(f) => {
+                let mut s = f.snapshot.clone();
+                if xdis_ledger::now_ms() - f.at_ms > VIEW_STALE_MS {
+                    s.state = "Stopped";
+                }
+                (s, f.log.clone())
+            }
+            None => (
+                Snapshot {
+                    state: "Waiting",
+                    ..Snapshot::default()
+                },
+                vec![format!("Waiting for a run's view: {}", path.display())],
+            ),
+        };
+        snapshot.selected = None;
+        for w in &mut snapshot.workers {
+            w.selected = false;
+        }
+        tui.set_log(log);
+        let (columns, rows) = crate::display::terminal_size();
+        if let Ok(bytes) = tui.draw(&snapshot, columns, rows, style) {
+            if err.write_all(&bytes).and_then(|()| err.flush()).is_err() {
+                break;
+            }
+        }
+        for _ in 0..5 {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    crate::tui::restore_terminal();
+    Ok(exit::OK)
 }
 
 fn status(db: &Path, id: Option<&str>) -> anyhow::Result<u8> {

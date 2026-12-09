@@ -1161,6 +1161,7 @@ pub fn run(
     let mut out = Display::new(out, display::Mode::from_env(quiet));
     out.set_quiet(quiet);
     let log = opts.state_dir.join("logs").join(format!("{}.log", run.id));
+    out.publish_to(opts.state_dir.join(crate::display::LIVE_FILE));
     match out.log_to(&log, opts.verbose) {
         Ok(()) => out.log_line(
             "INFO",

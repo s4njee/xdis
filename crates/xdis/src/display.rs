@@ -14,6 +14,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use xdis_ledger::{format_utc_ms, now_ms};
 
 /// How often the live block may be redrawn.
@@ -21,11 +22,19 @@ const REDRAW_EVERY: Duration = Duration::from_millis(200);
 /// How often a summary line is printed when stderr is not a terminal.
 const SUMMARY_EVERY: Duration = Duration::from_secs(10);
 
+/// How often the full-screen view's frame is written for `xdis view`.
+const PUBLISH_EVERY: Duration = Duration::from_secs(1);
+/// Log lines a published frame carries, for the viewer's log box.
+const PUBLISH_LOG: usize = 200;
+/// The frame's file name, in the ledger's directory.
+pub const LIVE_FILE: &str = "live.json";
+
 /// The run, as the display shows it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Running, Draining or Aborting.
-    pub state: &'static str,
+    #[serde(deserialize_with = "intern")]
+    pub state: Name,
     pub units_total: usize,
     pub units_settled: usize,
     pub units_failed: usize,
@@ -45,7 +54,7 @@ pub struct Snapshot {
     pub selected: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerRow {
     pub name: String,
     /// connecting, ready, waiting for an answer, excluded, …
@@ -66,7 +75,7 @@ pub struct WorkerRow {
 pub const HISTORY: usize = 240;
 
 /// A worker's machine, for its panel.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostRow {
     pub stats: xdis_proto::HostStats,
     /// Average CPU use, oldest first, one per sample.
@@ -75,10 +84,11 @@ pub struct HostRow {
     pub cpu: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnitRow {
     pub name: String,
-    pub phase: &'static str,
+    #[serde(deserialize_with = "intern")]
+    pub phase: Name,
     /// Tasks (chunks of pages) done, of all of the archive's.
     pub done: usize,
     pub total: usize,
@@ -86,6 +96,48 @@ pub struct UnitRow {
     pub ratio: Option<f64>,
     /// How far packing has come, 0 to 1, while the archive is packed.
     pub packed: Option<f64>,
+}
+
+/// A state or phase name. The alias keeps serde from treating it as borrowed from the input, which
+/// [`intern`] makes it not.
+pub type Name = &'static str;
+
+/// Reads a state or phase name as the `&'static str` the snapshot keeps. Each distinct name is
+/// leaked once, so a viewer reading a frame a second stays the same size.
+fn intern<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let name = String::deserialize(d)?;
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let names = names.get_or_insert_with(HashSet::new);
+    if let Some(known) = names.get(name.as_str()) {
+        return Ok(*known);
+    }
+    let leaked: &'static str = Box::leak(name.into_boxed_str());
+    names.insert(leaked);
+    Ok(leaked)
+}
+
+/// What `xdis view` draws: the full-screen view's snapshot and its log box, as the coordinator
+/// last drew them, written about once a second to the file [`Display::publish_to`] names.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveFrame {
+    /// When it was written, in ms since the Unix epoch.
+    pub at_ms: i64,
+    /// The xdis build that wrote it.
+    #[serde(default)]
+    pub rev: String,
+    pub snapshot: Snapshot,
+    pub log: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct LiveFrameRef<'a> {
+    at_ms: i64,
+    rev: &'a str,
+    snapshot: &'a Snapshot,
+    log: Vec<&'a str>,
 }
 
 impl Snapshot {
@@ -243,6 +295,9 @@ pub struct Display<W: Write> {
     size: Option<(usize, usize)>,
     /// The full-screen view, in [`Mode::Tui`].
     tui: Option<crate::tui::Tui>,
+    /// Where frames for `xdis view` go, and when the last one did.
+    live: Option<PathBuf>,
+    last_live: Option<Instant>,
 }
 
 impl<W: Write> Display<W> {
@@ -264,6 +319,45 @@ impl<W: Write> Display<W> {
             },
             size: None,
             tui: (mode == Mode::Tui).then(|| crate::tui::Tui::new(true)),
+            live: None,
+            last_live: None,
+        }
+    }
+
+    /// Writes the view's frame to `path` about once a second while the view is drawn, for
+    /// `xdis view` (on this machine, or over ssh from another). The file goes when the display does.
+    pub fn publish_to(&mut self, path: PathBuf) {
+        self.live = Some(path);
+    }
+
+    fn publish(&mut self, snapshot: &Snapshot, now: Instant) {
+        let Some(path) = &self.live else {
+            return;
+        };
+        if self
+            .last_live
+            .is_some_and(|t| now.duration_since(t) < PUBLISH_EVERY)
+        {
+            return;
+        }
+        self.last_live = Some(now);
+        let log = self
+            .tui
+            .as_ref()
+            .map(|t| t.log_tail(PUBLISH_LOG))
+            .unwrap_or_default();
+        let frame = LiveFrameRef {
+            at_ms: now_ms(),
+            rev: env!("XDIS_GIT_REV"),
+            snapshot,
+            log,
+        };
+        let Ok(bytes) = serde_json::to_vec(&frame) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
         }
     }
 
@@ -364,6 +458,9 @@ impl<W: Write> Display<W> {
         if !self.due(now) {
             return;
         }
+        if matches!(self.mode, Mode::Tui | Mode::Live) {
+            self.publish(snapshot, now);
+        }
         match self.mode {
             Mode::Tui => {
                 let (columns, rows) = self.size.unwrap_or_else(terminal_size);
@@ -452,6 +549,9 @@ impl<W: Write> Write for Display<W> {
 
 impl<W: Write> Drop for Display<W> {
     fn drop(&mut self) {
+        if let Some(path) = &self.live {
+            let _ = std::fs::remove_file(path);
+        }
         if let Some(tui) = &mut self.tui {
             let _ = self.out.write_all(tui.leave(crate::tui::REPLAY_END).as_bytes());
             // Typing echoes again.
@@ -485,7 +585,7 @@ impl RunLog {
 }
 
 /// The terminal's columns and rows: stderr's, else `COLUMNS` and `LINES`, else 100 by 50.
-fn terminal_size() -> (usize, usize) {
+pub(crate) fn terminal_size() -> (usize, usize) {
     if let Some((terminal_size::Width(w), terminal_size::Height(h))) =
         terminal_size::terminal_size_of(io::stderr())
     {
@@ -504,6 +604,27 @@ fn terminal_size() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_published_frame_reads_back_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIVE_FILE);
+        let mut d = Display::test_tui(Vec::new());
+        d.publish_to(path.clone());
+        d.tui.as_mut().unwrap().record("one\ntwo\n");
+        d.publish(&snapshot(), Instant::now());
+        let frame: LiveFrame = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(frame.snapshot, snapshot());
+        assert_eq!(frame.log, ["one", "two"]);
+        // Not again within a second, and the file goes with the display.
+        std::fs::remove_file(&path).unwrap();
+        d.publish(&snapshot(), Instant::now());
+        assert!(!path.exists());
+        d.publish(&snapshot(), Instant::now() + PUBLISH_EVERY);
+        assert!(path.exists());
+        drop(d);
+        assert!(!path.exists());
+    }
 
     fn snapshot() -> Snapshot {
         Snapshot {

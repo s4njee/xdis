@@ -100,6 +100,20 @@ impl Tui {
         self.on_screen
     }
 
+    /// The log box's last `n` lines, oldest first.
+    pub fn log_tail(&self, n: usize) -> Vec<&str> {
+        self.log
+            .iter()
+            .skip(self.log.len().saturating_sub(n))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Replaces the log box's lines (`xdis view`, which draws another process's frame).
+    pub fn set_log(&mut self, lines: Vec<String>) {
+        self.log = lines.into();
+    }
+
     /// The line being written, before its newline.
     pub fn partial(&self) -> &str {
         &self.partial
