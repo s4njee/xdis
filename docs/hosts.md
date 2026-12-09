@@ -51,6 +51,19 @@ Arch Linux on a Ryzen 9 7900X (24 threads). Reach it as `apollo`, the `~/.ssh/co
 address 192.168.3.1 (this box's USB 10G adapter `enp20s0u1` is 192.168.3.2). Its LAN address
 192.168.1.115 does not answer from here. The Mac is on a separate 10G link to apollo (192.168.2.0/24).
 
+- The X540's interface names change between boots (`enp25s0f*` or `enp24s0f*`; apollo dual-boots
+  macOS, which moves PCI bus numbers). So since 2026-12-09 apollo's NetworkManager profiles match ports
+  by MAC address, not by name:
+  - `freya-test` (192.168.3.1, this box's link) is port 1, `a0:36:9f:e5:2e:1a`;
+  - `mac10g-x540` (in the `mac10g` bond, 192.168.2.3, the Mac's link) is port 0, `a0:36:9f:e5:2e:18`;
+  - `freya-usb10g` (192.168.2.4) is this box's USB adapter, `00:e0:4c:68:00:0f`, if it is ever plugged
+    into apollo instead.
+- If apollo drops out after a restart, an IPv6 link-local login still works with no addresses set up:
+  `ping -6 ff02::1%enp20s0u1` finds it, then `ssh -o HostKeyAlias=192.168.1.115 'sanjee@fe80::…%enp20s0u1'`.
+- macOS on apollo is not a worker: the encoder there would be a clang build (this box's is GCC 16), so
+  its output is not expected to be byte-identical. `scripts/setup-macos-worker.sh` builds the tools for
+  a try; it was never finished, as macOS crashed.
+
 Set up on 2026-12-08:
 - `libavif` 1.4.2 (aom 3.15.2), `imagemagick` 7.1.2-34 and `fd` 10.5.0, at the versions of apollo's package
   database (synced 2026-10-22). apollo's own downloads were too slow, so the packages and their
