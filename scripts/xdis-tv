@@ -1,0 +1,13 @@
+#!/bin/sh
+# The run's live view on a TV (apollo's): `xdis view` on freya, the coordinator, full screen in kitty
+# on the main display. It reconnects whenever the link or the run goes away, and keeps the screen from
+# blanking while it runs. freya lets this key run only `xdis view` (a forced command in its
+# authorized_keys; docs/hosts.md).
+#
+#   install -m755 scripts/xdis-tv ~/.local/bin/xdis-tv     (on apollo)
+exec systemd-inhibit --what=idle --who=xdis-tv --why="xdis dashboard on the TV" \
+  kitty --class xdis-tv --title xdis --start-as=fullscreen \
+    -o font_family=Hack -o font_size="${XDIS_TV_FONT_SIZE:-7}" -o background=#000000 -o foreground=#c8c8c8 \
+    -o window_padding_width=0 -o hide_window_decorations=yes -o confirm_os_window_close=0 \
+    -o cursor_blink_interval=0 -o mouse_hide_wait=1 -o enable_audio_bell=no \
+    sh -c 'while :; do ssh -tt -i ~/.ssh/id_xdis_view -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=10 -o ConnectTimeout=5 sanjee@192.168.3.2; printf "\033[2J\033[Hxdis: no connection to freya, trying again...\n"; sleep 3; done'

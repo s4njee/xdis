@@ -91,6 +91,23 @@ again afterwards, or expect `xdis doctor` to report apollo as not byte-identical
 
 Use the same checks as for the Mac, with `apollo` as the host.
 
+## The TV: apollo's display shows the run
+
+apollo's HDMI output (a 75" TV, 3840×2160 at 1.7× in KDE Plasma on Wayland) shows the coordinator's
+live view, set up on 2026-12-09:
+- The coordinator writes its full-screen view's frame to `live.json` beside the ledger about once a
+  second (`~/.local/state/xdo/live.json` here). `xdis view` draws it at its own terminal's size.
+- On apollo, `~/.local/bin/xdis-tv` (`scripts/xdis-tv`) opens kitty full screen (Hack, 7 pt, black) and
+  runs `ssh -tt sanjee@192.168.3.2` with the key `~/.ssh/id_xdis_view`, again whenever the
+  connection ends. It holds a logind idle inhibitor, so the screen does not blank.
+- In this box's `~/.ssh/authorized_keys` that key is
+  `restrict,pty,command="cd …/xdo && COLORTERM=truecolor exec target/release/xdis view"`: it can only
+  show the view, with no shell and no forwarding.
+- Start it from here: `ssh apollo 'systemd-run --user --unit=xdis-tv --collect
+  --setenv=WAYLAND_DISPLAY=wayland-1 --setenv=XDG_RUNTIME_DIR=/run/user/1000 ~/.local/bin/xdis-tv'`.
+  Stop it with `ssh apollo systemctl --user stop xdis-tv`. It does not start at login: no autostart
+  entry was added.
+
 ## Production remote: `windows`, through WSL2
 
 The Windows 11 machine downstairs (`DESKTOP-580JSSE`, 192.168.50.166): a Ryzen 9 7950X (16 cores, 32

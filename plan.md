@@ -1016,9 +1016,12 @@ Step 10 notes (2026-12-08, the full Dekai run):
 
   ```
   target/release/xdis run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
-      --open-units 32 --accept-mismatch fb3f33b4999ea63f --accept-mismatch baf57373f68adc4c \
-      --accept-mismatch f0e070c5f0066365
+      --open-units 32 --accept-mismatch a36e1955202afff0 --accept-mismatch 860761fca57dc711 \
+      --accept-mismatch b0c3834ab5b1f9b3
   ```
+
+  - Since 2026-12-09 02:26 (local) on build e23e9ce (`xdis view`), with these IDs for local, apollo and
+    windows. The run's view also shows on apollo's TV (docs/hosts.md).
 
   - Since 2026-12-08 21:00 (local), with a third worker, `windows`: the 7950X downstairs, through WSL2,
     at 22 slots and about 80% of that machine (`docs/hosts.md`, `plan-windows.md`). The three IDs are
