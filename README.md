@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/icon-dark.png" alt="xdis" width="128" height="128">
+<img src="assets/icon.png" alt="xdis" width="128" height="128">
 
 # xdis
 
