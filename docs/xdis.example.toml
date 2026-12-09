@@ -36,3 +36,14 @@ xs_rs_path = "~/.local/bin/xs-rs"
 # kind = "ssh"
 # host = "192.168.1.115"
 # slots = 24
+
+# The Windows box downstairs, through WSL2 (docs/hosts.md). `windows` is an ~/.ssh/config alias whose
+# ProxyCommand is scripts/wsl-proxy.sh. Its own limit is 12 threads' worth of CPU, half of the machine
+# with Windows' overhead counted, so 12 slots.
+# [[worker]]
+# name = "windows"
+# kind = "ssh"
+# host = "windows"
+# slots = 12
+# scratch = "~/.cache/xdis"
+# xs_rs_path = "~/.local/bin/xs-rs"

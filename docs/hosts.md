@@ -77,3 +77,95 @@ library it links is present on apollo. A `pacman -Syu` on apollo replaces it wit
 again afterwards, or expect `xdis doctor` to report apollo as not byte-identical.
 
 Use the same checks as for the Mac, with `apollo` as the host.
+
+## Production remote: `windows`, through WSL2
+
+The Windows 11 machine downstairs (`DESKTOP-580JSSE`, 192.168.50.166): a Ryzen 9 7950X (16 cores, 32
+threads, AVX-512, the same CPU as this box), 31 GiB, 1.1 TB free on C:, Wi-Fi only (Wi-Fi 6E, 216 Mbps link
+when checked). Windows 11 Pro build 26300, an Insider build. Someone uses it: there is a console login and
+a tmux session in its Ubuntu distro. Set up on 2026-12-08 (`plan-windows.md`), without restarting WSL or
+changing anything on the Windows side.
+
+What was already there:
+- WSL 3.0.5, with an `Ubuntu` distro (the default, in use, its own sshd on 2222) and an `archlinux` one.
+  xdis uses `archlinux` only.
+- The Windows OpenSSH server, running as a service, with `DefaultShell` set to `bash.exe`, so
+  `ssh Yoges@192.168.50.166` lands in Ubuntu as `sanjee`.
+- Sleep and hibernation off, and Windows Update's active hours 09:00-02:00.
+
+**At most half of it.** Everything xdis runs there is in the `archlinux` distro's `user-1000.slice`, limited
+by `/etc/systemd/system/user-1000.slice.d/50-xdis.conf`: `CPUQuota=1200%`, `MemoryHigh=10G`,
+`MemoryMax=12G`. The worker has 12 slots.
+- 12 threads, not 16, because Windows spends extra CPU outside the VM: running it, and relaying and
+  encrypting its traffic a second time in its OpenSSH server. With every slot encoding, Windows' total CPU
+  (`\Processor(_Total)\% Processor Time`, 2 s samples, including about 6% of its own use) was:
+
+  | slots and quota | average | peak |
+  |---|---|---|
+  | 15 encoding, 16 threads | 42.5% | 58% |
+  | 14, 14 threads | 49.8% | 52% |
+  | 12, 12 threads | 43.2% | 44.8% |
+
+- Inside the slice, `nproc` honours the quota and prints 12.
+- `.wslconfig` is not used for this: changing it needs `wsl --shutdown`, which would end the Ubuntu
+  session, and it would limit Ubuntu too.
+- The VM's 15 GiB are shared with Ubuntu. The slice peaked at 2.1 GiB.
+
+How the coordinator reaches it: there is no port forward, firewall rule or keep-alive task on Windows.
+- Arch's sshd runs as a normal service on port **2223** inside WSL, keys only.
+- `~/.ssh/config` here has `Host windows`, whose `ProxyCommand` is
+  `scripts/wsl-proxy.sh Yoges@192.168.50.166 archlinux 2223`.
+  - It logs in to Windows and runs `wsl.exe -d archlinux -u root -- /usr/local/bin/xdis-wsl-keeper 2223`.
+    - This starts WSL, the distro and sshd if they were stopped (it needs no desktop login).
+    - It prints the distro's address on WSL's NAT switch, which changes when WSL restarts.
+    - Then it **stays** while any connection to sshd lasts, and ends by itself 15-45 s after the last one.
+      WSL stops a distro about 15 s after its last `wsl.exe` process ends, open ssh connections or not.
+      Without the keeper, a connection was cut after 18 s. With it, one lasted 6 minutes, and the keepers
+      were gone once nothing was connected.
+  - Then it connects with `ssh -W <that address>:2223` through the same Windows server.
+- A connection takes 0.7 s, or 3.1 s when the distro was stopped.
+- The host key (`windows-archlinux` in `known_hosts`) was read over the Windows login, which is already
+  trusted.
+- **Two routes that don't work, and why the script avoids them.** Both go through WSL's Windows-to-Linux
+  relay.
+  - `wsl.exe … /usr/sbin/sshd -i` over a pipe: a closed connection never reaches the distro. After a lost
+    heartbeat, the old worker and its xs-rs servers lived on, and every reconnect was refused ("another
+    worker is serving run …").
+  - `ssh -W 127.0.0.1:2223` (WSL's localhost forwarding): with data flowing both ways at once, it stalls
+    for good. 60 MB each way got stuck after 49 MB, so heartbeats stopped after about 30 s of encoding.
+  - Over the distro's own address, 60 MB each way takes 15-17 s, the same as a plain Windows login.
+  - A dead link (the client and its proxy killed together) ends the remote session.
+- `scp` and `sftp` to the Windows login hang (the subsystem goes through `bash.exe`). To copy files, pipe
+  `tar` through `ssh`, which is binary-safe.
+
+Packages: the same as apollo, set up by `scripts/setup-wsl-arch.sh`, run as root in the distro. A copy is in
+`C:\Users\Yoges\xdis-setup\` with the files it installs. It is idempotent.
+- The distro was upgraded to apollo's Arch Linux Archive snapshot (2026-10-22), which is pinned in its
+  mirrorlist.
+- Then this box's `libavif-1.4.2-1.1-x86_64_v4` (CachyOS-signed, checked here) was installed with
+  `pacman -U --arch x86_64_v4`.
+- `IgnorePkg = libavif aom imagemagick ghostscript` keeps an upgrade from replacing them.
+- xs-rs is the pinned build (`f8759509e268`), in `~/.local/bin/xs-rs`.
+
+Byte identity: `xdis doctor` gives fingerprint `f0e070c5f0066365`, and its four calibration hashes match
+this box's. Only version strings, the kernel and the OS differ, as with apollo. The 5 rehearsal archives
+(770 pages) were encoded once by this box alone and once by `windows` alone: all 770 AVIF pages are
+byte-identical.
+
+Speed: `windows` alone did the 770 pages in about 75 s at 12 slots. This box did them in 182 s, at 4 slots
+beside the live run. The link carried 304 MiB out and 187 MiB back in that time. Over the Wi-Fi, 100 MB
+takes about 7 s one way.
+
+Inside a VM there are no `hwmon` sensors or thermal zones, so the view shows no temperature for it. The
+clock reads a constant 4.49 GHz, and the per-CPU meters show all 32 vCPUs, although the slice uses at
+most 12 threads' worth in total.
+
+Checks:
+
+```bash
+ssh windows 'pacman -Q libavif aom imagemagick ghostscript; nproc; cat /proc/self/cgroup'
+```
+
+```bash
+xdis doctor
+```
