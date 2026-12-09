@@ -195,3 +195,59 @@ fn one_worker_per_run_per_host_and_old_scratch_is_cleared() {
         "the session's scratch is deleted on exit"
     );
 }
+
+#[test]
+fn set_cores_moves_the_worker_and_resizes_its_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Worker::start(dir.path(), &[]);
+    assert_eq!(w.hello("r1", "s1")["type"], "hello_ack");
+    let pid = w.child.id();
+    let affinity = || {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let cores = |w: &mut Worker| loop {
+        let v = w.recv();
+        if v["type"] != "host" {
+            return v;
+        }
+    };
+    w.send(json!({"v": 1, "type": "set_cores", "cores": 1}));
+    let one = cores(&mut w);
+    assert_eq!(
+        (one["type"].as_str(), one["cores"].as_u64()),
+        (Some("cores"), Some(1)),
+        "{one}"
+    );
+    assert!(one["error"].is_null(), "{one}");
+    let cpus: Vec<u64> = one["cpus"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_u64().unwrap())
+        .collect();
+    assert!(!cpus.is_empty() && cpus.len() <= 2, "{one}");
+    // The threads it started with were moved, not only those to come.
+    let list = affinity();
+    assert!(
+        list == cpus[0].to_string()
+            || list == format!("{}-{}", cpus[0], cpus[cpus.len() - 1])
+            || list.contains(','),
+        "{list} vs {cpus:?}"
+    );
+    assert!(one["slots"].as_u64().unwrap() >= 1);
+
+    // More than the machine has is all of it.
+    w.send(json!({"v": 1, "type": "set_cores", "cores": 100000}));
+    let all = cores(&mut w);
+    assert!(all["cores"].as_u64().unwrap() >= 1, "{all}");
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap();
+    assert_eq!(affinity(), online.trim());
+    w.stdin = None;
+    assert!(w.wait_exit(Duration::from_secs(3)));
+}

@@ -40,6 +40,7 @@ static ON_SCREEN: AtomicBool = AtomicBool::new(false);
 /// Leaves the full-screen view, if one is up: before the process exits without unwinding, and
 /// on a panic.
 pub fn restore_terminal() {
+    crate::keys::restore();
     if ON_SCREEN.swap(false, Ordering::SeqCst) {
         let _ = io::stderr().write_all(LEAVE.as_bytes());
         let _ = io::stderr().flush();
@@ -292,8 +293,12 @@ fn frame(f: &mut Frame, s: &Snapshot, log: &VecDeque<String>, style: Style) {
         let units_h = (s.units.len() as u16 + 2).min(bottom.height / 2).max(3);
         Layout::vertical([Constraint::Length(units_h), Constraint::Min(0)]).areas(bottom)
     };
-    let fits = usize::from(units_area.height.saturating_sub(2));
+    let mut fits = usize::from(units_area.height.saturating_sub(2));
     let mut units: Vec<Line> = Vec::new();
+    if fits > 1 && !s.units.is_empty() {
+        units.push(view::unit_heading());
+        fits -= 1;
+    }
     let shown = if s.units.len() > fits {
         fits.saturating_sub(1)
     } else {
@@ -388,6 +393,7 @@ mod tests {
                     phase: "encoding",
                     done: 1,
                     total: 4,
+                    ..Default::default()
                 })
                 .collect(),
             ..Default::default()
@@ -729,6 +735,7 @@ mod tests {
                     ((total - settled) as f64 * 1.62) as u64 - f as u64,
                 )),
                 questions: 0,
+                selected: Some(1),
                 workers: vec![
                     WorkerRow {
                         name: "local".into(),
@@ -771,6 +778,9 @@ mod tests {
                         },
                         done: *done,
                         total: *total,
+                        ratio: (*done > 0).then_some(0.38 + (n % 7) as f64 * 0.06),
+                        packed: (n < 14 && done + 1 >= *total && n % 3 == 0)
+                            .then(|| (f as f64 / 20.0 + n as f64 * 0.1) % 1.0),
                     })
                     .collect(),
             };

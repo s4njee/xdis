@@ -273,6 +273,12 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
         fingerprint: fingerprint.to_json(),
     })?;
 
+    let mut slots = args.slots as usize;
+    // Threads kept free beside the slots (the local worker leaves two for packing and the rest),
+    // kept when the worker is given other cores.
+    let spare = crate::cpus::allowed()
+        .map_or(0, |cpus| cpus.len())
+        .saturating_sub(slots);
     let mut queue: VecDeque<(i64, Task)> = VecDeque::new();
     let mut running: HashMap<i64, (i64, CancelToken)> = HashMap::new();
     // Every task this session started, until `release`: its scratch directories.
@@ -285,7 +291,7 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
     let mut next_stats = Instant::now() + Duration::from_secs(STATS_SECS);
     let stop_reason = loop {
         // Start queued tasks while slots are free.
-        while !draining && running.len() < args.slots as usize {
+        while !draining && running.len() < slots {
             let Some((task_id, task)) = queue.pop_front() else {
                 break;
             };
@@ -436,6 +442,26 @@ pub fn main(args: WorkerArgs) -> anyhow::Result<u8> {
                     }
                     Ok(())
                 }
+                Ok(ToWorker::SetCores { cores }) => {
+                    let msg = match set_cores(cores as usize, spare) {
+                        Ok((cores, cpus, n)) => {
+                            slots = n;
+                            FromWorker::Cores {
+                                cores,
+                                cpus,
+                                slots: n as u32,
+                                error: None,
+                            }
+                        }
+                        Err(e) => FromWorker::Cores {
+                            cores,
+                            cpus: Vec::new(),
+                            slots: slots as u32,
+                            error: Some(format!("{e:#}")),
+                        },
+                    };
+                    out.send(&msg)
+                }
                 Ok(ToWorker::Drain) => {
                     draining = true;
                     let mut result = Ok(());
@@ -514,4 +540,17 @@ fn spawn_task(tools: &Tools, task_id: i64, task: Task, cancel: CancelToken, out:
             result,
         });
     });
+}
+
+/// Moves this worker and its encoders to `cores` of the machine's physical cores. Returns the
+/// cores, their CPUs, and the slots that fit them: their threads less `spare`, at least one.
+fn set_cores(cores: usize, spare: usize) -> anyhow::Result<(u32, Vec<u16>, usize)> {
+    let (cpus, total) = crate::cpus::choose_of_all(cores)?;
+    crate::cpus::pin_tree(&cpus)?;
+    let slots = cpus.len().saturating_sub(spare).max(1);
+    Ok((
+        cores.clamp(1, total) as u32,
+        cpus.iter().filter_map(|&c| u16::try_from(c).ok()).collect(),
+        slots,
+    ))
 }

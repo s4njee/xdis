@@ -20,11 +20,20 @@ struct Counters {
     disks: HashMap<String, (u64, u64, u64)>,
 }
 
+/// The CPU package's RAPL domain (AMD and Intel alike).
+const RAPL: &str = "sys/class/powercap/intel-rapl:0";
+
 pub struct HostSampler {
     /// `/` normally; a test's fake tree otherwise.
     root: PathBuf,
     last: Option<(Instant, Counters)>,
     allowed: Vec<u16>,
+    /// The physical core of each logical CPU, and how many cores there are.
+    core_of: HashMap<usize, usize>,
+    cores_total: usize,
+    /// The CPU package's energy counter (µJ) when last read, and where it wraps.
+    energy: Option<(Instant, u64)>,
+    energy_range: u64,
 }
 
 impl HostSampler {
@@ -32,14 +41,49 @@ impl HostSampler {
         let allowed = crate::cpus::allowed()
             .map(|cpus| cpus.into_iter().filter_map(|c| u16::try_from(c).ok()).collect())
             .unwrap_or_default();
+        let online = crate::cpus::online().unwrap_or_default();
+        let mut core_of = HashMap::new();
+        let cores = crate::cpus::cores(&online).unwrap_or_default();
+        for (i, core) in cores.iter().enumerate() {
+            for &cpu in &core.cpus {
+                core_of.insert(cpu, i);
+            }
+        }
+        let root: PathBuf = root.into();
+        let energy_range = fs::read_to_string(root.join(RAPL).join("max_energy_range_uj"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(u64::MAX);
         let mut sampler = HostSampler {
-            root: root.into(),
+            root,
             last: None,
             allowed,
+            core_of,
+            cores_total: cores.len(),
+            energy: None,
+            energy_range,
         };
         // The first sample has something to compare with.
         let _ = sampler.sample_at(Instant::now());
         sampler
+    }
+
+    /// The CPU package's average power since the last reading, from its RAPL energy counter
+    /// (only root may read it on most systems).
+    fn watts(&mut self, now: Instant) -> Option<f32> {
+        let uj: u64 = self.read(&format!("{RAPL}/energy_uj"))?.trim().parse().ok()?;
+        let last = self.energy.replace((now, uj));
+        let (then, before) = last?;
+        let secs = now.duration_since(then).as_secs_f64();
+        if secs <= 0.0 {
+            return None;
+        }
+        let used = if uj >= before {
+            uj - before
+        } else {
+            self.energy_range.saturating_sub(before) + uj
+        };
+        Some((used as f64 / 1e6 / secs) as f32)
     }
 
     /// The machine since the last sample; `None` where there is no `/proc`.
@@ -135,6 +179,24 @@ impl HostSampler {
             .and_then(|p| p.split_once('/'))
             .and_then(|(r, t)| Some((r.parse().ok()?, t.parse().ok()?)))
             .unwrap_or((0, 0));
+        // The worker's CPUs change when it is given other cores.
+        if let Ok(now_allowed) = crate::cpus::allowed() {
+            self.allowed = now_allowed
+                .into_iter()
+                .filter_map(|c| u16::try_from(c).ok())
+                .collect();
+        }
+        let cores = {
+            let mut seen: Vec<usize> = self
+                .allowed
+                .iter()
+                .filter_map(|c| self.core_of.get(&usize::from(*c)).copied())
+                .collect();
+            seen.sort_unstable();
+            seen.dedup();
+            seen.len()
+        };
+        let cpu_watts = self.watts(now);
         let pressure = |what: &str| -> Option<f32> {
             self.read(&format!("proc/pressure/{what}"))?
                 .lines()
@@ -145,6 +207,9 @@ impl HostSampler {
                 .ok()
         };
         let stats = HostStats {
+            cores: cores as u32,
+            cores_total: self.cores_total as u32,
+            cpu_watts,
             cpus,
             allowed: self.allowed.clone(),
             mhz: average_mhz(&cpuinfo),

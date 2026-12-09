@@ -101,24 +101,85 @@ pub fn limit_to_cores(n: usize) -> anyhow::Result<Vec<usize>> {
             cores.len()
         );
     };
+    pin_threads(std::process::id() as i32, &cpus)?;
+    Ok(cpus)
+}
+
+/// The logical CPUs that are online, from `/sys/devices/system/cpu/online` (`0-31`).
+pub fn online() -> anyhow::Result<Vec<usize>> {
+    let text = fs::read_to_string("/sys/devices/system/cpu/online").context("read the online CPUs")?;
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',').filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b): (usize, usize) = (a.parse()?, b.parse()?);
+        cpus.extend(a..=b);
+    }
+    Ok(cpus)
+}
+
+/// `n` of the machine's physical cores (all of them online, whatever this process's affinity is
+/// now), as [`choose`] picks them; and the number of cores there are.
+pub fn choose_of_all(n: usize) -> anyhow::Result<(Vec<usize>, usize)> {
+    let cores = cores(&online()?)?;
+    let total = cores.len();
+    let n = n.clamp(1, total);
+    Ok((choose(&cores, n).expect("n is at most the cores"), total))
+}
+
+/// Moves every thread of this process, and every process it started (and theirs), to `cpus`:
+/// what is running now and what starts later.
+pub fn pin_tree(cpus: &[usize]) -> anyhow::Result<()> {
+    let me = std::process::id() as i32;
+    let mut parents: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+    for entry in fs::read_dir("/proc").context("list processes")?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        // `pid (comm) state ppid …`; comm may hold spaces and parentheses.
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(ppid) = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse().ok())
+        else {
+            continue;
+        };
+        parents.entry(ppid).or_default().push(pid);
+    }
+    let mut todo = vec![me];
+    while let Some(pid) = todo.pop() {
+        // A process that ended meanwhile is fine.
+        if let Err(e) = pin_threads(pid, cpus) {
+            if pid == me {
+                return Err(e);
+            }
+        }
+        todo.extend(parents.get(&pid).into_iter().flatten());
+    }
+    Ok(())
+}
+
+/// Affinity is per thread: sets it on every thread of `pid` that exists already; new threads and
+/// child processes inherit it.
+fn pin_threads(pid: i32, cpus: &[usize]) -> anyhow::Result<()> {
     let mut set = CpuSet::new();
-    for &cpu in &cpus {
+    for &cpu in cpus {
         set.set(cpu).context("build the CPU set")?;
     }
-    // Affinity is per thread: set it on every thread that exists already, then new threads and
-    // child processes inherit it.
-    let tasks: Vec<i32> = fs::read_dir("/proc/self/task")
-        .context("list this process's threads")?
+    let tasks: Vec<i32> = fs::read_dir(format!("/proc/{pid}/task"))
+        .with_context(|| format!("list the threads of process {pid}"))?
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse().ok())
         .collect();
     for tid in tasks {
         match sched_setaffinity(Pid::from_raw(tid), &set) {
             Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
-            Err(e) => return Err(e).context(format!("pin thread {tid} to CPUs {}", list(&cpus))),
+            Err(e) => return Err(e).context(format!("pin thread {tid} to CPUs {}", list(cpus))),
         }
     }
-    Ok(cpus)
+    Ok(())
 }
 
 /// `0-3,8-11` style, as in /proc/self/status.
@@ -182,6 +243,17 @@ mod tests {
         assert!(!cores.is_empty());
         let total: usize = cores.iter().map(|c| c.cpus.len()).sum();
         assert_eq!(total, allowed.len());
+    }
+
+    #[test]
+    fn this_host_has_online_cpus_and_cores_to_choose() {
+        let online = online().unwrap();
+        assert!(!online.is_empty());
+        let (cpus, total) = choose_of_all(1).unwrap();
+        assert!(total >= 1 && !cpus.is_empty() && cpus.iter().all(|c| online.contains(c)));
+        // More than there are is all of them.
+        let (all, _) = choose_of_all(10_000).unwrap();
+        assert_eq!(all, online);
     }
 
     #[test]

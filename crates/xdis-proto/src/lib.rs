@@ -38,6 +38,11 @@ pub enum ToWorker {
     Release {
         task_ids: Vec<i64>,
     },
+    /// Run on `cores` physical cores of the machine from now on (its encoders included), with
+    /// slots to match. The worker answers with [`FromWorker::Cores`].
+    SetCores {
+        cores: u32,
+    },
     /// Accept no more tasks; finish the current ones, then say `bye` and exit.
     Drain,
     /// Cancel everything, clean up, and exit.
@@ -91,6 +96,15 @@ pub enum FromWorker {
     },
     FingerprintChanged {
         fingerprint: Value,
+    },
+    /// After [`ToWorker::SetCores`]: the cores and CPUs it now runs on, and its slots; or why
+    /// it could not.
+    Cores {
+        cores: u32,
+        cpus: Vec<u16>,
+        slots: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// What the worker's machine is doing, every [`STATS_SECS`], for the live view.
     Host(Box<HostStats>),
@@ -157,6 +171,14 @@ pub struct HostStats {
     pub top_disk: Option<DiskBusy>,
     #[serde(default)]
     pub disks: u32,
+    /// Physical cores the worker may run on, and the machine's.
+    #[serde(default)]
+    pub cores: u32,
+    #[serde(default)]
+    pub cores_total: u32,
+    /// The CPU package's power draw, in watts (RAPL), where it is readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_watts: Option<f32>,
 }
 
 /// A temperature sensor: `cpu`, `ccd1`, `gpu`, `nvme0`, `dimm`, `enp20s0`, `hdd`.

@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-nix = { version = "0.32", features = ["signal", "process", "fs", "sched"] }
+nix = { version = "0.32", features = ["signal", "process", "fs", "sched", "term", "poll"] }
 terminal_size = "0.4.4"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 serde = { version = "1.0.229", features = ["derive"] }

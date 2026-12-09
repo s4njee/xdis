@@ -10,6 +10,7 @@ pub mod fingerprint;
 pub mod guard;
 pub mod host;
 pub mod job;
+pub mod keys;
 pub mod paths;
 pub mod remote;
 pub mod session;

@@ -787,6 +787,8 @@ enum Event {
     },
     /// A line typed at a mismatch prompt, or `None` once stdin is closed (E8.3).
     Answer(Option<String>),
+    /// A key or line typed at the full-screen view.
+    Typed(crate::keys::Input),
     /// The first or second Ctrl-C (or SIGTERM). A third exits at once.
     Interrupt(u32),
 }
@@ -879,6 +881,9 @@ struct OpenUnit {
     baseline_only: HashSet<u32>,
     /// Packing waits for the answer about mixed chunks (E8.6).
     awaiting_mixed: bool,
+    /// The original and encoded bytes of the pages of the chunks done so far.
+    bytes_in: u64,
+    bytes_out: u64,
 }
 
 impl OpenUnit {
@@ -993,6 +998,8 @@ struct Worker {
     /// The worker's machine, from its last sample, and its CPU use over the last samples.
     host: Option<xdis_proto::HostStats>,
     cpu_history: VecDeque<u8>,
+    /// Physical cores chosen at the keyboard; given to every session of this worker.
+    cores: Option<u32>,
 }
 
 impl Worker {
@@ -1083,6 +1090,9 @@ struct Driver<'a, W: Write> {
     plans: Gate,
     packs: Gate,
     writes: Gate,
+    /// Keys typed at the full-screen view, and the machine they act on.
+    keys: Option<crate::keys::Keys>,
+    selected: usize,
 }
 
 /// Runs (or resumes) `run` to the end. The caller holds the run lock, and installed `signals`
@@ -1199,7 +1209,13 @@ pub fn run(
         plans: Gate::new(PLANS_MAX),
         packs: Gate::new(PACKS_MAX),
         writes: Gate::new(WRITES_MAX),
+        keys: None,
+        selected: 0,
     };
+    if driver.out.is_tui() {
+        let tx = driver.events_tx.clone();
+        driver.keys = crate::keys::Keys::start(move |input| tx.send(Event::Typed(input)).is_ok());
+    }
     driver.reconcile(&discovered.candidates)?;
     driver.known_failures(&discovered.candidates)?;
     *interrupts.lock().expect("interrupts") = Some(driver.events_tx.clone());
@@ -1305,6 +1321,7 @@ fn make_workers(opts: &Options, layout: &Layout) -> anyhow::Result<Vec<Worker>> 
             waiting_for_space: false,
             host: None,
             cpu_history: VecDeque::new(),
+            cores: None,
         });
     }
     Ok(workers)
@@ -1475,12 +1492,35 @@ impl<W: Write> Driver<'_, W> {
     }
 
     /// What the display shows (E10.1).
+    /// How far an archive being packed has come, from the size of what is written so far: with
+    /// staging elsewhere, the archive built there and then its copy into the library, half each.
+    fn pack_progress(&self, u: &OpenUnit) -> Option<f64> {
+        let estimate = u.packed_estimate()? as f64;
+        let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len()) as f64;
+        let part = size(&self.layout.part(u.record.id, u.publish_to()));
+        let done = if self.opts.staging.is_some() {
+            let built = size(&self.layout.unit_dir(u.record.id).join("packed.zip"));
+            // The built archive is gone once it is copied.
+            let built = if built == 0.0 && part > 0.0 {
+                estimate
+            } else {
+                built
+            };
+            (built + part) / (2.0 * estimate)
+        } else {
+            part / estimate
+        };
+        Some(done.clamp(0.0, 1.0))
+    }
+
     fn snapshot(&mut self) -> Snapshot {
+        let (keys, selected) = (self.keys.is_some(), self.selected);
         let now = Instant::now();
         let workers = self
             .workers
             .iter_mut()
-            .map(|w| {
+            .enumerate()
+            .map(|(wi, w)| {
                 let state = if w.excluded {
                     "excluded"
                 } else if w.connecting.is_some() {
@@ -1515,6 +1555,7 @@ impl<W: Write> Driver<'_, W> {
                         history: w.cpu_history.iter().copied().collect(),
                         cpu: w.fingerprint.as_ref().and_then(|f| f.fields.get("cpu").cloned()),
                     }),
+                    selected: keys && wi == selected,
                 }
             })
             .collect();
@@ -1536,6 +1577,10 @@ impl<W: Write> Driver<'_, W> {
                 },
                 done: u.chunks.len().saturating_sub(u.remaining),
                 total: u.chunks.len(),
+                ratio: (u.bytes_in > 0).then(|| u.bytes_out as f64 / u.bytes_in as f64),
+                packed: (u.phase == Phase::Packing)
+                    .then(|| self.pack_progress(u))
+                    .flatten(),
             })
             .collect();
         Snapshot {
@@ -1552,6 +1597,7 @@ impl<W: Write> Driver<'_, W> {
             workers,
             units,
             questions: self.waiting(),
+            selected: self.keys.is_some().then_some(self.selected),
             elapsed: now.duration_since(self.started),
             eta: self.eta(now),
         }
@@ -2111,6 +2157,10 @@ impl<W: Write> Driver<'_, W> {
             let done_dir = self.layout.done(next.unit, next.idx);
             if done_dir.is_dir() {
                 if let Ok(manifest) = unit.chunks[i].check(&done_dir) {
+                    self.open
+                        .get_mut(&next.unit)
+                        .expect("open")
+                        .count_done(i, &manifest);
                     if let Some(lease) =
                         self.ledger
                             .begin_attempt(task_id, ADOPTED, None, TaskState::Verifying)?
@@ -2498,11 +2548,66 @@ impl<W: Write> Driver<'_, W> {
                 }
                 self.on_pulled(worker, results)
             }
-            Event::Answer(line) => {
+            Event::Answer(line) | Event::Typed(crate::keys::Input::Line(line)) => {
                 self.on_answer(line);
+                if self.waiting() == 0 {
+                    if let Some(keys) = &self.keys {
+                        keys.lines(false);
+                    }
+                }
+                Ok(())
+            }
+            Event::Typed(crate::keys::Input::Key(key)) => {
+                self.on_key(key);
                 Ok(())
             }
             Event::Interrupt(_) => Ok(()),
+        }
+    }
+
+    /// A key at the full-screen view: choose a machine, or give it a core more or fewer.
+    fn on_key(&mut self, key: crate::keys::Key) {
+        use crate::keys::Key;
+        let n = self.workers.len().max(1);
+        match key {
+            Key::Next => self.selected = (self.selected + 1) % n,
+            Key::Previous => self.selected = (self.selected + n - 1) % n,
+            Key::Machine(i) if i < self.workers.len() => self.selected = i,
+            Key::Machine(_) => {}
+            Key::More => self.change_cores(self.selected, 1),
+            Key::Fewer => self.change_cores(self.selected, -1),
+        }
+        // Show it at once.
+        self.out.redraw_soon();
+    }
+
+    /// Gives worker `wi` `delta` more physical cores (fewer when negative), within 1 and its
+    /// machine's. This machine's: the coordinator, packing and transfers move along with it.
+    fn change_cores(&mut self, wi: usize, delta: i32) {
+        let Some(w) = self.workers.get_mut(wi) else {
+            return;
+        };
+        let Some(host) = &w.host else {
+            return;
+        };
+        if host.cores_total == 0 {
+            return;
+        }
+        let now = w.cores.unwrap_or(host.cores.max(1));
+        let cores = (i64::from(now) + i64::from(delta)).clamp(1, i64::from(host.cores_total)) as u32;
+        if Some(cores) == w.cores || (w.cores.is_none() && cores == host.cores) {
+            return;
+        }
+        w.cores = Some(cores);
+        if w.remote.is_none() {
+            let pinned =
+                crate::cpus::choose_of_all(cores as usize).and_then(|(cpus, _)| crate::cpus::pin_tree(&cpus));
+            if let Err(e) = pinned {
+                let _ = writeln!(self.out, "Cannot move xdis to {cores} cores here: {e:#}");
+            }
+        }
+        if let Some(s) = &mut w.session {
+            let _ = s.send(&ToWorker::SetCores { cores });
         }
     }
 
@@ -2530,6 +2635,9 @@ impl<W: Write> Driver<'_, W> {
                     w.scratch = Some(scratch);
                     self.out
                         .info(format_args!("Worker {} connected: {} slots.", w.name, w.slots));
+                }
+                if let Some(cores) = w.cores {
+                    let _ = session.send(&ToWorker::SetCores { cores });
                 }
                 return self.on_fingerprint(wi, &fingerprint, false);
             }
@@ -2639,6 +2747,26 @@ impl<W: Write> Driver<'_, W> {
                 w.unreported = w.pushing_bytes;
             }
             FromWorker::TaskProgress { .. } => {}
+            FromWorker::Cores {
+                cores,
+                cpus,
+                slots,
+                error,
+            } => {
+                if let Some(e) = error {
+                    let _ = writeln!(self.out, "Worker {} cannot change its cores: {e}", w.name);
+                    w.cores = None;
+                } else {
+                    w.slots = slots as usize;
+                    let cpus: Vec<usize> = cpus.into_iter().map(usize::from).collect();
+                    self.out.info(format_args!(
+                        "Worker {}: {cores} {} (CPUs {}), {slots} slots.",
+                        w.name,
+                        if cores == 1 { "core" } else { "cores" },
+                        crate::cpus::list(&cpus)
+                    ));
+                }
+            }
             FromWorker::Host(stats) => {
                 let all: u64 = stats.cpus.iter().map(|&c| u64::from(c)).sum();
                 let average = all.checked_div(stats.cpus.len() as u64).unwrap_or(0) as u8;
@@ -2738,6 +2866,7 @@ impl<W: Write> Driver<'_, W> {
                 fs::create_dir_all(done.parent().expect("done has a parent"))?;
                 fs::rename(&incoming, &done)
                     .with_context(|| format!("move {} into done/", incoming.display()))?;
+                unit.count_done(i, &manifest);
                 self.ledger
                     .end_attempt(lease, &done_with(manifest, fingerprint))?;
                 unit.remaining -= 1;
@@ -3092,9 +3221,13 @@ impl<W: Write> Driver<'_, W> {
                 self.summary.bytes_before += bytes_before;
                 self.summary.bytes_after += bytes_after;
                 format!(
-                    "{progress} converted {name}: {} → {}",
+                    "{progress} converted {name}: {} → {} ({})",
                     human_bytes(*bytes_before),
-                    human_bytes(*bytes_after)
+                    human_bytes(*bytes_after),
+                    crate::view::saving(
+                        *bytes_after as f64 / (*bytes_before).max(1) as f64,
+                        crate::view::Style::PLAIN
+                    )
                 )
             }
             UnitEnd::Skipped(reason) => {
@@ -3152,7 +3285,38 @@ impl OpenUnit {
             failed: None,
             baseline_only: HashSet::new(),
             awaiting_mixed: false,
+            bytes_in: 0,
+            bytes_out: 0,
         }
+    }
+
+    /// Counts a chunk done, with its manifest, toward the archive's size so far.
+    fn count_done(&mut self, idx: usize, manifest_json: &str) {
+        let Some(TaskSpec::Chunk(chunk)) = self.chunks.get(idx) else {
+            return;
+        };
+        let Ok(manifest) = serde_json::from_str::<Manifest>(manifest_json) else {
+            return;
+        };
+        self.bytes_in += chunk.pages.iter().map(|p| p.compressed_size).sum::<u64>();
+        self.bytes_out += manifest.pages.iter().map(|p| p.size).sum::<u64>();
+    }
+
+    /// The size the packed archive will roughly have: the source less its pages, plus what they
+    /// were encoded to (complete once every chunk is done).
+    fn packed_estimate(&self) -> Option<u64> {
+        let pages: u64 = self
+            .chunks
+            .iter()
+            .map(|c| match c {
+                TaskSpec::Chunk(c) => c.pages.iter().map(|p| p.compressed_size).sum(),
+                TaskSpec::Exec(_) => 0,
+            })
+            .sum();
+        if pages == 0 {
+            return None;
+        }
+        Some(self.record.stamp.size.saturating_sub(pages) + self.bytes_out)
     }
 }
 

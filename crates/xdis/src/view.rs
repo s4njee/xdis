@@ -101,6 +101,8 @@ pub(crate) enum Ink {
     Fill,
     /// A full progress bar.
     Done,
+    /// Packing's progress bar, green.
+    Pack,
     /// A bar's track.
     Track,
     Size,
@@ -165,6 +167,7 @@ impl Ink {
             Ink::Rule => (RULE, "90"),
             Ink::Live => (LIVE, "97"),
             Ink::Fill | Ink::Done => (CRIMSON, "31"),
+            Ink::Pack => (COOL, "32"),
             Ink::Track => (TRACK, "90"),
             Ink::Size => (SIZE, "37"),
             Ink::Rate => (RATE, "37"),
@@ -200,6 +203,7 @@ impl Ink {
             Ink::Rule => base.fg(rgb(RULE)),
             Ink::Live => base.fg(rgb(LIVE)),
             Ink::Fill | Ink::Done => base.fg(rgb(CRIMSON)),
+            Ink::Pack => base.fg(rgb(COOL)),
             Ink::Track => base.fg(rgb(TRACK)),
             Ink::Size => base.fg(rgb(SIZE)),
             Ink::Rate => base.fg(rgb(RATE)),
@@ -319,6 +323,11 @@ impl Line {
 /// A progress bar `w` columns wide, pip's: `━` runs, crimson on a grey track, with a half cell at
 /// the edge. Without colour the track needs other glyphs to show.
 pub(crate) fn push_bar(line: &mut Line, frac: f64, w: usize, style: Style) {
+    push_bar_in(line, frac, w, style, None);
+}
+
+/// [`push_bar`] in `ink` (crimson when `None`).
+pub(crate) fn push_bar_in(line: &mut Line, frac: f64, w: usize, style: Style, ink: Option<Ink>) {
     let frac = if frac.is_finite() {
         frac.clamp(0.0, 1.0)
     } else {
@@ -341,7 +350,7 @@ pub(crate) fn push_bar(line: &mut Line, frac: f64, w: usize, style: Style) {
     }
     let halves = (frac * w as f64 * 2.0) as usize;
     let (full, half) = (halves / 2, halves % 2);
-    let ink = if frac >= 1.0 { Ink::Done } else { Ink::Fill };
+    let ink = ink.unwrap_or(if frac >= 1.0 { Ink::Done } else { Ink::Fill });
     line.push(ink, "━".repeat(full));
     if half == 1 {
         line.push(ink, "╸");
@@ -378,8 +387,8 @@ pub(crate) fn push_meter(line: &mut Line, percent: u8, w: usize, style: Style) {
     line.push(Ink::Track, "━".repeat(rest));
 }
 
-/// The last `w` values (0-100) as a fine braille line, one to four dots high, in crimson; an idle
-/// moment is a grey baseline.
+/// The last `w` values (0-100) as a fine braille line, one to four dots high, green when light
+/// to red when full; an idle moment is a grey baseline.
 pub(crate) fn push_sparkline(line: &mut Line, values: &[u8], w: usize, style: Style) {
     const DOTS: [&str; 5] = ["⣀", "⣀", "⣤", "⣶", "⣿"];
     const ASCII: [&str; 5] = ["_", ".", ":", "=", "#"];
@@ -388,7 +397,14 @@ pub(crate) fn push_sparkline(line: &mut Line, values: &[u8], w: usize, style: St
     line.push(Ink::Plain, " ".repeat(w - shown.len()));
     for &v in shown {
         let step = (usize::from(v.min(100)) * 4 + 50) / 100;
-        line.push(if step == 0 { Ink::Track } else { Ink::Fill }, glyphs[step]);
+        line.push(
+            if step == 0 {
+                Ink::Track
+            } else {
+                Ink::Heat(v.min(100))
+            },
+            glyphs[step],
+        );
     }
 }
 
@@ -542,6 +558,18 @@ pub(crate) fn header(s: &Snapshot, w: usize, style: Style) -> Vec<Line> {
         head.push(Ink::Dim, dot)
             .push(Ink::Failed, format!("{} question(s) waiting", s.questions));
     }
+    if s.selected.is_some() {
+        let (lr, ud) = if style.unicode {
+            ("←→", "↑↓")
+        } else {
+            ("tab", "+/-")
+        };
+        head.push(Ink::Dim, dot)
+            .push(Ink::Plain, lr)
+            .push(Ink::Dim, " machine  ")
+            .push(Ink::Plain, ud)
+            .push(Ink::Dim, " cores");
+    }
     out.push(head);
 
     let frac = if s.units_total == 0 {
@@ -612,6 +640,9 @@ fn build(s: &Snapshot, w: usize, detail: Detail, unit_rows: usize, style: Style)
             title.push(Ink::Plain, "open archives");
             out.push(rule(title, w, style));
         }
+        if detail != Detail::Compact {
+            out.push(unit_heading());
+        }
         for u in s.units.iter().take(unit_rows) {
             out.push(unit_row(u, style));
         }
@@ -640,10 +671,54 @@ pub(crate) fn unit_row(u: &UnitRow, style: Style) -> Line {
         u.done as f64 / u.total as f64
     };
     push_bar(&mut line, frac, 16, style);
-    line.push(Ink::Plain, format!(" {:>5}/{:<5} ", u.done, u.total))
+    line.push(Ink::Plain, format!(" {:>5}/{:<5} ", u.done, u.total));
+    // Packing, in green: a bare track (or nothing, without colour) until it starts.
+    match u.packed {
+        Some(p) => {
+            push_bar_in(&mut line, p, 8, style, Some(Ink::Pack));
+            line.push(Ink::Pack, format!(" {:>3.0}%", p * 100.0));
+        }
+        None if style.palette != Palette::None && style.unicode => {
+            line.push(Ink::Track, "━".repeat(8)).push(Ink::Plain, "     ");
+        }
+        None => {
+            line.push(Ink::Plain, " ".repeat(13));
+        }
+    }
+    // What the pages encoded so far saved.
+    match u.ratio {
+        Some(r) => line.push(Ink::Size, format!(" {:>5}", saving(r, style))),
+        None => line.push(Ink::Dim, format!(" {:>5}", "")),
+    };
+    line.push(Ink::Plain, " ")
         .push(Ink::Dim, format!("{:<10} ", u.phase))
         .push(Ink::Plain, u.name.clone());
     line
+}
+
+/// The heading over [`unit_row`]s.
+pub(crate) fn unit_heading() -> Line {
+    let mut line = Line::default();
+    line.push(
+        Ink::Dim,
+        format!(
+            "  {:<16}{:^13}{:<13} {:>5} {:<10} archive",
+            "encoded", "chunks", "packed", "saved", "phase"
+        ),
+    );
+    line
+}
+
+/// How much smaller, `−53%` (or `+4%` when larger), from the new size as a fraction of the old.
+pub(crate) fn saving(ratio: f64, style: Style) -> String {
+    let change = (ratio - 1.0) * 100.0;
+    if change.round() == 0.0 {
+        "0%".into()
+    } else if change < 0.0 {
+        format!("{}{:.0}%", if style.unicode { "−" } else { "-" }, -change)
+    } else {
+        format!("+{change:.0}%")
+    }
 }
 
 /// xdis's share of a machine: slots, pages, transfers.
@@ -652,8 +727,13 @@ fn xdis_line(wk: &WorkerRow, host: Option<&HostStats>, style: Style) -> Line {
     let mut line = Line::default();
     line.push(Ink::Dim, " xdis  ")
         .push(Ink::Plain, format!("{}/{}", wk.busy, wk.slots))
-        .push(Ink::Dim, " encoding")
-        .push(Ink::Dim, dot)
+        .push(Ink::Dim, " encoding");
+    if let Some(h) = host.filter(|h| h.cores_total > 0) {
+        line.push(Ink::Dim, dot)
+            .push(Ink::Live, h.cores.to_string())
+            .push(Ink::Dim, format!("/{} cores", h.cores_total));
+    }
+    line.push(Ink::Dim, dot)
         .push(Ink::Rate, format!("{:.0}", wk.pages_per_min))
         .push(Ink::Dim, " pages/min");
     if let (Some(push), Some(pull)) = (wk.push_rate, wk.pull_rate) {
@@ -709,6 +789,9 @@ pub(crate) fn panel_parts(wk: &WorkerRow, w: usize, detail: Detail, style: Style
     let dot = if style.unicode { " · " } else { " - " };
     let mut out = Vec::new();
     let mut title = Line::default();
+    if wk.selected {
+        title.push(Ink::Fill, if style.unicode { "▸ " } else { "> " });
+    }
     title.push(Ink::Live, wk.name.clone());
     if let Some(cpu) = wk.host.as_ref().and_then(|h| h.cpu.as_deref()) {
         title.push(Ink::Dim, dot).push(Ink::Plain, short_cpu(cpu));
@@ -746,6 +829,9 @@ pub(crate) fn panel_parts(wk: &WorkerRow, w: usize, detail: Detail, style: Style
     if let Some(mhz) = h.mhz {
         tail.push(Ink::Plain, format!(" {:.2}", f64::from(mhz) / 1000.0))
             .push(Ink::Dim, "GHz");
+    }
+    if let Some(watts) = h.cpu_watts {
+        tail.push(Ink::Plain, format!(" {watts:.0}")).push(Ink::Dim, "W");
     }
     tail.push(Ink::Dim, "  load ").push(
         Ink::Plain,
@@ -1010,6 +1096,9 @@ mod tests {
                     busy: 64,
                 }),
                 disks: 6,
+                cores: 8,
+                cores_total: 16,
+                cpu_watts: Some(142.0),
             },
             history: (0..200).map(|i| (i % 100) as u8).collect(),
             cpu: Some("AMD Ryzen 9 7950X 16-Core Processor".into()),
@@ -1052,9 +1141,50 @@ mod tests {
                 phase: "encoding",
                 done: 51,
                 total: 223,
+                ratio: Some(0.47),
+                packed: None,
             }],
             questions: 0,
+            selected: None,
         }
+    }
+
+    #[test]
+    fn archives_show_packing_and_saving_and_keys_choose_a_machine() {
+        let mut s = snapshot();
+        s.units[0].phase = "packing";
+        s.units[0].packed = Some(0.5);
+        s.units[0].ratio = Some(1.04);
+        s.selected = Some(1);
+        s.workers[1].selected = true;
+        let lines = render(&s, 120, 200, Style::PLAIN);
+        let text = lines.join("\n");
+        assert!(lines[0].ends_with(" · ←→ machine  ↑↓ cores"), "{text}");
+        assert!(lines.iter().any(|l| l.starts_with("── ▸ apollo ·")), "{text}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("51/223   ━━━━╸───  50%   +4% packing    Adekan")),
+            "{text}"
+        );
+        assert!(lines.iter().any(|l| l.starts_with("  encoded  ")), "{text}");
+        // In colour the packing bar is green.
+        let colour = render(
+            &s,
+            120,
+            200,
+            Style {
+                palette: Palette::TrueColor,
+                ..Style::PLAIN
+            },
+        );
+        let (r, g, b) = COOL;
+        assert!(
+            colour.iter().any(|l| l.contains(&format!("{r};{g};{b}m━━━━"))),
+            "{colour:?}"
+        );
+        assert_eq!(saving(0.47, Style::PLAIN), "−53%");
+        assert_eq!(saving(0.999, Style::PLAIN), "0%");
     }
 
     #[test]
@@ -1080,7 +1210,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("46% 4.85GHz  load 14.2 12.8 10.1  stall cpu 3% mem 0% io 12%")),
+                .any(|l| l.contains("46% 4.85GHz 142W  load 14.2 12.8 10.1  stall cpu 3% mem 0% io 12%")),
             "{text}"
         );
         assert!(
@@ -1109,7 +1239,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("xdis  14/14 encoding · 420 pages/min · on CPUs 8-15,24-31")),
+                .any(|l| l.contains("xdis  14/14 encoding · 8/16 cores · 420 pages/min · on CPUs 8-15,24-31")),
             "{text}"
         );
         assert!(
@@ -1128,7 +1258,9 @@ mod tests {
         let cpu31 = lines.iter().filter(|l| l.contains(" 31 ")).count();
         assert_eq!(cpu31, 1, "{text}");
         assert!(
-            lines.iter().any(|l| l.contains("51/223   encoding   Adekan")),
+            lines
+                .iter()
+                .any(|l| l.contains("51/223                  −53% encoding   Adekan")),
             "{text}"
         );
     }
@@ -1172,8 +1304,20 @@ mod tests {
             "{:?}",
             lines[2]
         );
-        // Nothing else has colour: every 24-bit colour is a grey, crimson, or a temperature.
-        let text = lines.join("\n");
+        // The CPU history goes from green when light to red when full.
+        let cpu = lines.iter().find(|l| l.contains(" cpu ")).unwrap();
+        let (r, g, b) = heat_rgb(99);
+        assert!(cpu.contains(&format!("{r};{g};{b}m⣿")), "{cpu:?}");
+        let (r, g, b) = heat_rgb(1);
+        assert!(!cpu.contains(&format!("{r};{g};{b}m⣿")), "{cpu:?}");
+        // Nothing else has colour: every 24-bit colour is a grey, crimson, or a temperature (the
+        // CPU history's included).
+        let text: String = lines
+            .iter()
+            .filter(|l| !l.contains(" cpu "))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
         let temps: Vec<String> = [71.0f32, 44.0, 52.0]
             .iter()
             .zip(["cpu", "nvme0", "dimm"])

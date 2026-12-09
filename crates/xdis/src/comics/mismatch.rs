@@ -392,6 +392,11 @@ impl<W: Write> Driver<'_, W> {
     }
 
     fn start_reader(&mut self) {
+        // At the full-screen view, its key reader reads lines until the questions are answered.
+        if let Some(keys) = &self.keys {
+            keys.lines(true);
+            return;
+        }
         if self.mismatch.reader {
             return;
         }

@@ -183,13 +183,23 @@ to red scale. It shows:
 - **The run.** Elapsed time, ETA, a progress bar, archives settled and failed, pages encoded, and
   bytes before and after.
 - **A btop-like panel per machine:**
-  - CPU history, with load averages and pressure stall for CPU, memory and I/O;
+  - CPU history, green when light to red when full, with package power (where RAPL is
+    readable), load averages and pressure stall for CPU, memory and I/O;
   - a meter and clock for every core, with the cores xdis may use in green;
   - temperatures for the CPU and its dies, GPU, NVMe drives, memory and NIC;
   - memory, page cache, ZFS ARC and swap;
   - network and disk rates, with the busiest interface and disk;
-  - xdis's own load: busy slots, pages per minute, push and pull rates.
-- **The open archives**, each with its phase and progress, and a scrolling log.
+  - xdis's own load: busy slots, the cores it may use of the machine's, pages per minute, push
+    and pull rates.
+- **The open archives**, each with its encoding progress, a green packing bar, how much smaller
+  its pages have come out so far, and its phase; and a scrolling log, where each converted archive
+  says how much it saved.
+
+**Keys.** ← and → (or Tab, or 1 to 9) choose a machine; ↑ and ↓ (or + and −) give it a physical
+core more or fewer. The worker moves itself and its running encoders to the cores chosen, and its
+slots follow (its threads, less what it kept free at the start). On this machine the coordinator,
+packing and transfers move too. Running encodes are not stopped when slots shrink; the change
+lasts for this invocation, and is given again to a worker that reconnects. Ctrl-C still drains.
 
 On a pipe or under systemd, it prints one summary line every 10 s instead. Every run also writes a
 timestamped log to `~/.local/state/xdis/logs/`.

@@ -41,6 +41,8 @@ pub struct Snapshot {
     /// Since this invocation started, and the time left at the recent rate, once there is one.
     pub elapsed: Duration,
     pub eta: Option<Duration>,
+    /// The machine keys act on, when keys are read (the full-screen view).
+    pub selected: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -56,6 +58,8 @@ pub struct WorkerRow {
     pub pull_rate: Option<f64>,
     /// The worker's machine, once it has sent a sample.
     pub host: Option<HostRow>,
+    /// The machine keys act on.
+    pub selected: bool,
 }
 
 /// Samples of CPU use kept for the history line.
@@ -78,6 +82,10 @@ pub struct UnitRow {
     /// Tasks (chunks of pages) done, of all of the archive's.
     pub done: usize,
     pub total: usize,
+    /// The encoded pages' size against the originals' so far, 0.47 for 47%.
+    pub ratio: Option<f64>,
+    /// How far packing has come, 0 to 1, while the archive is packed.
+    pub packed: Option<f64>,
 }
 
 impl Snapshot {
@@ -326,6 +334,16 @@ impl<W: Write> Display<W> {
         }
     }
 
+    /// Full screen, where keys choose a machine and change its cores.
+    pub fn is_tui(&self) -> bool {
+        self.tui.is_some()
+    }
+
+    /// Draws again at the next chance, not after the usual wait.
+    pub fn redraw_soon(&mut self) {
+        self.last_draw = None;
+    }
+
     /// True when [`Display::status`] would show something now: build the snapshot only then.
     pub fn due(&self, now: Instant) -> bool {
         match self.mode {
@@ -436,6 +454,8 @@ impl<W: Write> Drop for Display<W> {
     fn drop(&mut self) {
         if let Some(tui) = &mut self.tui {
             let _ = self.out.write_all(tui.leave(crate::tui::REPLAY_END).as_bytes());
+            // Typing echoes again.
+            crate::keys::restore();
         }
         self.erase();
         let _ = self.out.flush();
@@ -511,6 +531,7 @@ mod tests {
                     push_rate: Some(2048.0),
                     pull_rate: Some(0.0),
                     host: None,
+                    selected: false,
                 },
             ],
             units: vec![UnitRow {
@@ -518,10 +539,13 @@ mod tests {
                 phase: "encoding",
                 done: 6,
                 total: 12,
+                ratio: Some(0.47),
+                packed: None,
             }],
             questions: 1,
             elapsed: Duration::from_secs(75),
             eta: None,
+            selected: None,
         }
     }
 
@@ -549,7 +573,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("6/12    encoding   Book.cbz")),
+            lines
+                .iter()
+                .any(|l| l.contains("6/12                   −53% encoding   Book.cbz")),
             "{text}"
         );
         assert!(snapshot().lines(30).iter().all(|l| crate::view::width(l) <= 30));
