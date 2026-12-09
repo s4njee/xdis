@@ -1,13 +1,20 @@
-//! Video sources for chunked ffmpeg jobs (backlog-ffmpeg.md F1): probe a file once with `ffprobe`
-//! ([`probe`]), then decide how to split it ([`split`]).
+//! Video sources for chunked ffmpeg jobs (backlog-ffmpeg.md F1 and F2): probe a file once with
+//! `ffprobe` ([`probe`]), find its scene cuts ([`scenes`]), decide how to split it ([`split`]),
+//! lay the chunks out over segments cut at closed keyframes ([`layout`]), and cut and check those
+//! segments ([`segment`]).
 //!
 //! The probe is plain data that serializes to JSON, so the ledger can keep it per file stamp and a
 //! rerun never reads a 30 GB remux again to learn its keyframes.
 
+pub mod layout;
 pub mod probe;
+pub mod scenes;
+pub mod segment;
 pub mod split;
 
 pub use probe::{FieldOrder, FrameRate, Keyframe, Probe, ProbeOptions, Stream, Video, PROBE_VERSION};
+pub use layout::{ChunkSource, Layout, Segment};
+pub use scenes::{SceneOptions, SCENES_VERSION};
 pub use split::{Chunk, Method, Requested, SplitPlan, SplitSettings};
 
 /// File extensions treated as video sources when a directory is searched.

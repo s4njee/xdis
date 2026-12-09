@@ -1,5 +1,6 @@
 //! The `xdis` command line (plan.md E10.3): `run comics-avif`, `runs`, `status`, `view`, `doctor`
-//! and `clean`; and for video sources, `probe` and `plan --explain` (backlog-ffmpeg.md F1).
+//! and `clean`; and for video sources, `probe`, `scenes`, `plan --explain` and `split`
+//! (backlog-ffmpeg.md F1 and F2).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -92,8 +93,12 @@ enum Command {
     },
     /// Probe video sources with ffprobe once, and keep what it finds in the ledger
     Probe(ProbeArgs),
+    /// Find the scene cuts of video sources and keep them in the ledger (decodes each one: CPU work)
+    Scenes(ScenesArgs),
     /// Show how video sources would be split into chunks for encoding, and why
     Plan(PlanArgs),
+    /// Cut one video source into checked segments for chunked encoding, with the chunk layout
+    Split(SplitArgs),
     /// Run tasks for a coordinator over stdin and stdout (started by xdis itself)
     #[command(hide = true)]
     Worker(WorkerCmd),
@@ -153,6 +158,45 @@ struct PlanArgs {
     chunk: u16,
     #[command(flatten)]
     probe: ProbeArgs,
+}
+
+#[derive(Debug, Args)]
+struct ScenesArgs {
+    /// scdet's threshold, 0 to 100: higher finds fewer cuts
+    #[arg(long, default_value_t = 10.0)]
+    threshold: f64,
+    /// Lines to scale each frame to before detecting
+    #[arg(long, default_value_t = 360, value_parser = clap::value_parser!(u32).range(64..=2160))]
+    height: u32,
+    /// The ffmpeg to run
+    #[arg(long, default_value = "ffmpeg", value_name = "PATH")]
+    ffmpeg: PathBuf,
+    #[command(flatten)]
+    probe: ProbeArgs,
+}
+
+#[derive(Debug, Args)]
+struct SplitArgs {
+    /// The video file
+    source: PathBuf,
+    /// Directory for the segments and chunks.json
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+    /// auto, whole, keyframes or scenes (scenes uses the list from xdis scenes)
+    #[arg(long, default_value = "auto", value_name = "METHOD")]
+    method: xdis_media::Requested,
+    /// Seconds a chunk aims for; the shortest is a third of it, the longest twice it
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(5..=120), value_name = "SECS")]
+    chunk: u16,
+    /// Print the plan, the layout and the ffmpeg command, and cut nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// The ffmpeg to run
+    #[arg(long, default_value = "ffmpeg", value_name = "PATH")]
+    ffmpeg: PathBuf,
+    /// The ffprobe to run
+    #[arg(long, default_value = "ffprobe", value_name = "PATH")]
+    ffprobe: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -305,6 +349,32 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             let failed =
                 crate::media::plan_cmd(&mut ledger, &probe_request(&args.probe), &settings, args.probe.json)?;
             Ok(if failed > 0 { exit::FAILED } else { exit::OK })
+        }
+        Command::Scenes(args) => {
+            let mut ledger = Ledger::open(&db)?;
+            let opts = xdis_media::SceneOptions {
+                ffmpeg: args.ffmpeg.clone(),
+                threshold: args.threshold,
+                height: args.height,
+                threads: 0,
+            };
+            let failed = crate::media::scenes_cmd(&mut ledger, &probe_request(&args.probe), &opts)?;
+            Ok(if failed > 0 { exit::FAILED } else { exit::OK })
+        }
+        Command::Split(args) => {
+            let mut ledger = Ledger::open(&db)?;
+            crate::media::split_cmd(
+                &mut ledger,
+                &crate::media::SplitRequest {
+                    source: args.source,
+                    out_dir: args.out,
+                    settings: xdis_media::SplitSettings::with_target(args.method, f64::from(args.chunk)),
+                    ffmpeg: args.ffmpeg,
+                    ffprobe: args.ffprobe,
+                    dry_run: args.dry_run,
+                },
+            )?;
+            Ok(exit::OK)
         }
         Command::Worker(_) => unreachable!("handled above"),
     }

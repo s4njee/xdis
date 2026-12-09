@@ -5,8 +5,11 @@
 //!   or keyframes too sparse to give two chunks.
 //! - **Keyframe chunks (F2.1):** cut at keyframes that close their GOP, merged toward the target
 //!   length. A stream copy cuts there with no re-encode.
-//! - **Scene chunks (F2.2):** asked for explicitly. Scene detection is not built yet, so the plan
-//!   says so and falls back to keyframe chunks.
+//! - **Scene chunks (F2.2, F2.3):** chunks start at scene cuts where the source has a scene list,
+//!   merged toward the target length. A scene longer than the longest chunk is cut at a closed
+//!   keyframe, or at the target. Chunks need not start at keyframes: [`crate::layout`] pads each
+//!   with source from the closed keyframe before it, and the worker trims the padding.
+//!   `auto` uses scene chunks when a scene list exists, and keyframe chunks otherwise.
 
 use serde::{Deserialize, Serialize};
 
@@ -153,7 +156,8 @@ fn video_seconds(v: &Video, fallback_s: f64) -> f64 {
 }
 
 /// Chooses how to split `probe` under `settings` (see the module notes).
-pub fn choose(probe: &Probe, settings: &SplitSettings) -> SplitPlan {
+/// `scenes` is the scene-cut frame list from F2.2, if the source has one.
+pub fn choose(probe: &Probe, settings: &SplitSettings, scenes: Option<&[u64]>) -> SplitPlan {
     let mut notes = Vec::new();
     let whole = |reason: String, notes: Vec<String>, frames: u64, total_s: f64, cut_points: usize| SplitPlan {
         method: Method::Whole,
@@ -232,23 +236,58 @@ pub fn choose(probe: &Probe, settings: &SplitSettings) -> SplitPlan {
         );
     }
 
-    let (chunks, longest) = keyframe_chunks(v.frames, total_s, &cuts, settings);
+    let spf = total_s / v.frames as f64;
+    let mut reasons = Vec::new();
+    let scene_cuts = match (settings.requested, scenes) {
+        (Requested::Scenes | Requested::Auto, Some(list)) => Some(clean_cuts(list, v.frames, spf)),
+        (Requested::Scenes, None) => {
+            reasons.push("no scene list yet (xdis scenes makes one), so this is the keyframe plan".into());
+            None
+        }
+        _ => None,
+    };
+    if let Some(sc) = scene_cuts {
+        let (chunks, _) = greedy(v.frames, total_s, &sc, &cuts, Some(spf), settings);
+        if chunks.len() >= 2 {
+            let starts = || chunks.iter().skip(1).map(|c| c.start_frame);
+            let at_scenes = starts().filter(|f| sc.binary_search_by_key(f, |c| c.0).is_ok()).count();
+            let at_keys = starts().filter(|f| cuts.binary_search_by_key(f, |c| c.0).is_ok()).count();
+            reasons.push(format!(
+                "{} scene cuts merged toward {:.0} s chunks: of {} chunk starts, {at_scenes} are scene cuts and {at_keys} closed keyframes",
+                sc.len(),
+                settings.target_s,
+                chunks.len() - 1
+            ));
+            if let Ok(l) = crate::layout::layout(v, &chunks) {
+                let pad = l.padded_frames();
+                if pad > 0 {
+                    notes.push(format!(
+                        "chunks that start between keyframes decode {pad} frames of padding ({:.1}% of the film) and trim them (F2.3)",
+                        pad as f64 * 100.0 / v.frames as f64
+                    ));
+                }
+            }
+            return SplitPlan {
+                method: Method::Scenes,
+                reasons,
+                notes,
+                chunks,
+                cut_points: cuts.len(),
+            };
+        }
+        reasons.push("the scene cuts allow only one chunk, so this is the keyframe plan".into());
+    }
+
+    let (chunks, longest) = greedy(v.frames, total_s, &cuts, &[], None, settings);
     if chunks.len() < 2 {
         let why = if cuts.is_empty() && open > 0 {
-            format!("all {open} keyframes are open-GOP, so a stream copy has nowhere to cut (F2.3 would)")
+            format!("all {open} keyframes are open-GOP, so a stream copy has nowhere to cut (scene chunks would)")
         } else {
             format!("{} usable keyframes over {} allow only one chunk", cuts.len(), clock(total_s))
         };
         return whole(why, notes, v.frames, total_s, cuts.len());
     }
 
-    let mut reasons = Vec::new();
-    let method = if settings.requested == Requested::Scenes {
-        reasons.push("scene chunks (F2.2) are not built yet, so this is the keyframe plan".into());
-        Method::Keyframes
-    } else {
-        Method::Keyframes
-    };
     let mut gaps: Vec<f64> = std::iter::once(0.0)
         .chain(cuts.iter().map(|c| c.1))
         .collect::<Vec<_>>()
@@ -277,7 +316,7 @@ pub fn choose(probe: &Probe, settings: &SplitSettings) -> SplitPlan {
         ));
     }
     SplitPlan {
-        method,
+        method: Method::Keyframes,
         reasons,
         notes,
         chunks,
@@ -285,38 +324,67 @@ pub fn choose(probe: &Probe, settings: &SplitSettings) -> SplitPlan {
     }
 }
 
-/// Greedy keyframe chunks: from each chunk's start, cut at the usable keyframe in `[min, max]`
-/// seconds that is nearest the target, or else at the first one past `min`. A tail shorter than
-/// `min` joins the chunk before it. Returns the chunks and the longest chunk in seconds.
-fn keyframe_chunks(frames: u64, total_s: f64, cuts: &[(u64, f64)], s: &SplitSettings) -> (Vec<Chunk>, f64) {
+/// Scene cuts as sorted, distinct `(frame, seconds)` inside the film.
+fn clean_cuts(frames_list: &[u64], frames: u64, spf: f64) -> Vec<(u64, f64)> {
+    let mut list: Vec<u64> = frames_list.iter().copied().filter(|&f| f > 0 && f < frames).collect();
+    list.sort_unstable();
+    list.dedup();
+    list.into_iter().map(|f| (f, f as f64 * spf)).collect()
+}
+
+/// The candidate in `[min, max]` seconds after `start_s` nearest the target.
+fn nearest(c: &[(u64, f64)], start_s: f64, s: &SplitSettings) -> Option<(u64, f64)> {
+    let lo = c.partition_point(|x| x.1 - start_s < s.min_s);
+    c[lo..]
+        .iter()
+        .take_while(|x| x.1 - start_s <= s.max_s)
+        .min_by(|a, b| (a.1 - start_s - s.target_s).abs().total_cmp(&(b.1 - start_s - s.target_s).abs()))
+        .copied()
+}
+
+/// The first candidate at least `min` seconds after `start_s`.
+fn first_past(c: &[(u64, f64)], start_s: f64, s: &SplitSettings) -> Option<(u64, f64)> {
+    c.get(c.partition_point(|x| x.1 - start_s < s.min_s)).copied()
+}
+
+/// Greedy chunks. From each chunk's start, cut at the `primary` candidate in `[min, max]` seconds
+/// nearest the target; else at such a `fallback` candidate; else, with `force_spf` (seconds a
+/// frame), at the target itself, since F2.3 can start a chunk on any frame; else at the first
+/// candidate past `min`, making a long chunk. A tail shorter than `min` joins the chunk before
+/// it. Returns the chunks and the longest chunk in seconds.
+fn greedy(
+    frames: u64,
+    total_s: f64,
+    primary: &[(u64, f64)],
+    fallback: &[(u64, f64)],
+    force_spf: Option<f64>,
+    s: &SplitSettings,
+) -> (Vec<Chunk>, f64) {
     let mut starts = vec![(0u64, 0.0f64)];
-    let mut i = 0;
     loop {
-        let (_, start_s) = *starts.last().expect("never empty");
-        if total_s - start_s < s.min_s * 2.0 && total_s - start_s <= s.max_s {
+        let (start_f, start_s) = *starts.last().expect("never empty");
+        let left = total_s - start_s;
+        if left < s.min_s * 2.0 && left <= s.max_s {
             break;
         }
-        while i < cuts.len() && cuts[i].1 - start_s < s.min_s {
-            i += 1;
-        }
-        let mut best: Option<usize> = None;
-        let mut j = i;
-        while j < cuts.len() && cuts[j].1 - start_s <= s.max_s {
-            let better = best.is_none_or(|b| {
-                (cuts[j].1 - start_s - s.target_s).abs() < (cuts[b].1 - start_s - s.target_s).abs()
-            });
-            if better {
-                best = Some(j);
-            }
-            j += 1;
-        }
-        let pick = best.or((i < cuts.len()).then_some(i));
+        let forced = || {
+            force_spf
+                .filter(|&spf| spf > 0.0 && left >= s.target_s + s.min_s)
+                .map(|spf| {
+                    let f = start_f + ((s.target_s / spf).round() as u64).max(1);
+                    (f, f as f64 * spf)
+                })
+        };
+        let pick = nearest(primary, start_s, s)
+            .or_else(|| nearest(fallback, start_s, s))
+            .or_else(forced)
+            .or_else(|| first_past(primary, start_s, s))
+            .or_else(|| first_past(fallback, start_s, s));
         let Some(p) = pick else { break };
-        if total_s - cuts[p].1 < s.min_s {
+        if p.0 <= start_f || p.0 >= frames || total_s - p.1 < s.min_s {
             break;
         }
-        starts.push(cuts[p]);
-        i = p + 1;
+        starts.push(p);
     }
     let mut chunks = Vec::with_capacity(starts.len());
     for (n, &(frame, at)) in starts.iter().enumerate() {
@@ -397,7 +465,7 @@ mod tests {
         // 100 minutes, a keyframe every 240 frames (about 10 s).
         let frames = 143_856;
         let p = probe(frames, &every(240, frames), &[]);
-        let plan = choose(&p, &SplitSettings::default());
+        let plan = choose(&p, &SplitSettings::default(), None);
         assert_eq!(plan.method, Method::Keyframes);
         assert_covers(&plan, frames);
         assert!((195..=205).contains(&plan.predicted_chunks()), "{}", plan.predicted_chunks());
@@ -413,7 +481,7 @@ mod tests {
         let keys = every(24, frames);
         let open: Vec<u64> = keys.iter().copied().filter(|f| f % (24 * 8) != 0).collect();
         let p = probe(frames, &keys, &open);
-        let plan = choose(&p, &SplitSettings::default());
+        let plan = choose(&p, &SplitSettings::default(), None);
         assert_eq!(plan.method, Method::Keyframes);
         assert_covers(&plan, frames);
         for c in &plan.chunks {
@@ -425,11 +493,11 @@ mod tests {
     #[test]
     fn short_sources_and_no_cut_points_stay_whole() {
         let short = probe(24 * 15, &[0], &[]);
-        assert_eq!(choose(&short, &SplitSettings::default()).method, Method::Whole);
+        assert_eq!(choose(&short, &SplitSettings::default(), None).method, Method::Whole);
 
         let frames = 24 * 600;
         let all_open = probe(frames, &every(24, frames), &every(24, frames)[1..]);
-        let plan = choose(&all_open, &SplitSettings::default());
+        let plan = choose(&all_open, &SplitSettings::default(), None);
         assert_eq!(plan.method, Method::Whole);
         assert!(plan.reasons[0].contains("open-GOP"), "{:?}", plan.reasons);
         assert_covers(&plan, frames);
@@ -440,13 +508,13 @@ mod tests {
         let frames = 24 * 600;
         let mut p = probe(frames, &every(240, frames), &[]);
         p.video.as_mut().unwrap().hdr.dolby_vision = Some("profile 8.1".into());
-        assert_eq!(choose(&p, &SplitSettings::default()).method, Method::Whole);
+        assert_eq!(choose(&p, &SplitSettings::default(), None).method, Method::Whole);
         let forced = SplitSettings::with_target(Requested::Keyframes, 30.0);
-        assert_eq!(choose(&p, &forced).method, Method::Keyframes);
+        assert_eq!(choose(&p, &forced, None).method, Method::Keyframes);
 
         let mut i = probe(frames, &every(240, frames), &[]);
         i.video.as_mut().unwrap().field_order = FieldOrder::Interlaced("tt".into());
-        assert_eq!(choose(&i, &SplitSettings::default()).method, Method::Whole);
+        assert_eq!(choose(&i, &SplitSettings::default(), None).method, Method::Whole);
     }
 
     #[test]
@@ -455,7 +523,7 @@ mod tests {
         let mut keys = every(240, 24 * 100);
         keys.extend(every(240, frames).into_iter().filter(|&f| f >= 24 * 300));
         let p = probe(frames, &keys, &[]);
-        let plan = choose(&p, &SplitSettings::default());
+        let plan = choose(&p, &SplitSettings::default(), None);
         assert_covers(&plan, frames);
         assert!(plan.notes.iter().any(|n| n.contains("longer than")), "{:?}", plan.notes);
     }
@@ -465,8 +533,51 @@ mod tests {
         // 65 s with keyframes every 5 s: 30 s + 35 s, never a 5 s tail.
         let frames = (65.0 * RATE.as_f64()) as u64;
         let p = probe(frames, &every(120, frames), &[]);
-        let plan = choose(&p, &SplitSettings::default());
+        let plan = choose(&p, &SplitSettings::default(), None);
         assert_covers(&plan, frames);
         assert!(plan.chunks.iter().all(|c| c.duration_s >= 10.0), "{:?}", plan.chunks);
+    }
+
+    #[test]
+    fn scene_chunks_start_at_scene_cuts_and_split_long_scenes() {
+        // 10 minutes, keyframes every 10 s, scene cuts every 7 s for the first 5 minutes, then
+        // one 5-minute scene.
+        let frames = 24 * 600;
+        let p = probe(frames, &every(240, frames), &[]);
+        let scenes: Vec<u64> = (1..43).map(|n| n * 7 * 24).collect();
+        let plan = choose(&p, &SplitSettings::default(), Some(&scenes));
+        assert_eq!(plan.method, Method::Scenes);
+        assert_covers(&plan, frames);
+        for c in &plan.chunks[..plan.chunks.len() - 1] {
+            assert!((10.0..=60.0).contains(&c.duration_s), "{c:?}");
+        }
+        let early: Vec<_> = plan.chunks.iter().skip(1).filter(|c| c.start_s < 290.0).collect();
+        assert!(!early.is_empty());
+        for c in early {
+            assert!(scenes.contains(&c.start_frame), "{c:?} does not start at a scene cut");
+        }
+        // The long scene is cut at closed keyframes, never left as one 5-minute chunk.
+        assert!(plan.chunks.iter().all(|c| c.duration_s <= 60.0), "{:?}", plan.chunks);
+    }
+
+    #[test]
+    fn scenes_without_a_list_fall_back_to_keyframes() {
+        let frames = 24 * 600;
+        let p = probe(frames, &every(240, frames), &[]);
+        let plan = choose(&p, &SplitSettings::with_target(Requested::Scenes, 30.0), None);
+        assert_eq!(plan.method, Method::Keyframes);
+        assert!(plan.reasons[0].contains("xdis scenes"), "{:?}", plan.reasons);
+    }
+
+    #[test]
+    fn scene_chunks_work_where_every_keyframe_is_open() {
+        let frames = 24 * 600;
+        let keys = every(24, frames);
+        let p = probe(frames, &keys, &keys[1..]);
+        let scenes: Vec<u64> = (1..20).map(|n| n * 29 * 24 + 5).collect();
+        let plan = choose(&p, &SplitSettings::default(), Some(&scenes));
+        assert_eq!(plan.method, Method::Scenes);
+        assert_covers(&plan, frames);
+        assert!(plan.notes.iter().any(|n| n.contains("padding")), "{:?}", plan.notes);
     }
 }

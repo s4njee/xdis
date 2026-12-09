@@ -8,9 +8,11 @@ use crate::{Error, Result};
 
 pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
-/// Version 4: what `ffprobe` found in each video source (backlog-ffmpeg.md F1.1), shared by all
-/// runs and jobs. A row is valid only while the file's stat columns and the probe's own version
-/// still match, so a changed file or a newer probe shape is probed again.
+/// Version 4: what `ffprobe` found in each video source (backlog-ffmpeg.md F1.1), and its scene
+/// cuts (F2.2), shared by all runs and jobs. A row is valid only while the file's stat columns and
+/// the row's own version still match, so a changed file or a newer probe shape is probed again.
+/// `detector` names the scene settings that move cuts, so lists from different thresholds
+/// coexist.
 const V4: &str = r#"
 CREATE TABLE probes (
     path       BLOB PRIMARY KEY,
@@ -22,6 +24,19 @@ CREATE TABLE probes (
     version    INTEGER NOT NULL,
     probe_json TEXT NOT NULL,
     probed_at  INTEGER NOT NULL
+) STRICT;
+CREATE TABLE scenes (
+    path        BLOB NOT NULL,
+    detector    TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    mtime_ns    INTEGER NOT NULL,
+    dev         INTEGER NOT NULL,
+    ino         INTEGER NOT NULL,
+    ctime_ns    INTEGER NOT NULL,
+    version     INTEGER NOT NULL,
+    frames_json TEXT NOT NULL,
+    detected_at INTEGER NOT NULL,
+    PRIMARY KEY (path, detector)
 ) STRICT;
 "#;
 

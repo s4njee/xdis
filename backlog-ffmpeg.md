@@ -135,6 +135,24 @@ pts. A sample of the Criterion folder (1080p, 2.4 TiB, 267 films, nearly all H.2
   filter chain. Chunks start on a frame whose cadence the filter can pick up. Mixed-cadence sources fall back to
   whole-file encoding unless the job forces chunks.
 
+**Built (2026-12-09): F2.1–F2.4.** F2.5 is not built: interlaced sources still plan as whole files.
+- **F2.1 and F2.3, `xdis split SOURCE --out DIR`:**
+  - It cuts the video stream once by stream copy, into segments that start at closed keyframes, using
+    `-segment_frames` with the keyframes' packet numbers.
+  - It checks every segment's packet count against the probe.
+  - It writes `chunks.json`, which lists each chunk's segments and its `trim` filter.
+  - Keyframe chunks are whole segments. A scene chunk is padded to the closed keyframes around it and trimmed
+    on the worker.
+- **F2.2, `xdis scenes PATH…`:**
+  - It runs ffmpeg's `scdet` on a 360-line decode, and keeps the cut frames in the ledger (the `scenes` table)
+    per file stamp and detector settings.
+  - `plan` and `split` use the newest list. `auto` prefers scene chunks when a list exists.
+  - A scene longer than the longest chunk is cut at a closed keyframe, or else at the target.
+- **Still to do:**
+  - Detection runs where the command runs, not yet as a task on a worker.
+  - Segments are pushed after the whole split, not as each one is cut.
+  - The ffmpeg round trip (`cargo test -p xdis-media --test split -- --ignored`) is written but has not run yet.
+
 ## F3. Encoding chunks (L)
 
 - **F3.1: The chunk task.** *AC:*
