@@ -125,7 +125,8 @@ What was already there:
 
 **About 80% of it** (the user's choice, raised from half on 2026-12-08). Everything xdis runs there is in
 the `archlinux` distro's `user-1000.slice`, limited by `/etc/systemd/system/user-1000.slice.d/50-xdis.conf`:
-`CPUQuota=2200%`, `MemoryHigh=10G`, `MemoryMax=12G`. The worker has 22 slots.
+`CPUQuota=2200%` by day (none at night, see below), `MemoryHigh=10G`, `MemoryMax=12G`. The worker has
+32 slots (22 until 2026-12-09).
 - Windows spends extra CPU outside the VM, running it and relaying and encrypting its traffic a second
   time in its OpenSSH server. So each encoder costs about 3.4% of the machine, where one thread is 3.1%.
   With every slot encoding, Windows' total CPU (`\Processor(_Total)\% Processor Time`, 2 s samples,
@@ -138,8 +139,22 @@ the `archlinux` distro's `user-1000.slice`, limited by `/etc/systemd/system/user
   | 12, 12 threads (the half setting) | 43.2% | 44.8% |
   | 22, 22 threads (the setting kept) | 76.6% | 79% |
 
-  To change it, edit the drop-in, run `systemctl daemon-reload` in the distro, and set the worker's
-  `slots` to match.
+  | 32 (no limit) | 100% | 100% |
+
+- **Changed live with `scripts/windows-cpu`** (since 2026-12-09), with no restart:
+  - The worker has 32 slots, so the slice's limit alone decides its share. Running encoders speed up or
+    slow down within a second.
+  - `windows-cpu 80` (about 80% of Windows' total), `windows-cpu 23t` (threads), `windows-cpu max`.
+    With no argument it shows the setting.
+  - It edits the drop-in through `wsl.exe -u root`, so a setting also holds after a restart.
+- **On a schedule**, the user's from 2026-12-09: 80% from 09:00 to midnight and all of it from midnight
+  to 09:00 (local time).
+  - `systemd/xdis-windows-cpu.timer`, installed as a user timer here (lingering is on), runs
+    `windows-cpu auto` at 00:00 and 09:00.
+  - It retries every minute until Windows answers. `auto` decides by the time it runs, so a late retry
+    is still right.
+  - A setting made by hand lasts until the next 00:00 or 09:00.
+  - At 32 slots with no limit, memory in the slice peaked at 6.2 GiB, under `MemoryMax=12G`.
 
 - Inside the slice, `nproc` honours the quota and prints the quota in threads.
 - `.wslconfig` is not used for this: changing it needs `wsl --shutdown`, which would end the Ubuntu

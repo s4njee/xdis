@@ -1,0 +1,77 @@
+#!/bin/sh
+# Sets how much of the Windows machine's CPU the `windows` worker may use, live: running encoders slow
+# down or speed up within a second, and nothing restarts (docs/hosts.md, `windows`).
+#
+#   windows-cpu            show the limit now
+#   windows-cpu 80         about 80% of Windows' total CPU, Windows' own overhead counted
+#   windows-cpu max        no limit: all 32 threads
+#   windows-cpu 22t        22 threads' worth, exactly
+#   windows-cpu auto       the schedule: 80% from 09:00 to midnight, all of it from midnight to 09:00
+#                          (local time; XDIS_WINDOWS_DAY, XDIS_WINDOWS_NIGHT, XDIS_WINDOWS_DAY_FROM).
+#                          A user timer runs it at 00:00 and 09:00 (systemd/xdis-windows-cpu.*).
+#
+# The limit is CPUQuota on user-1000.slice in the WSL distro, where xdis's worker and encoders run.
+# The worker has 32 slots, so the limit alone decides its share. A percentage becomes threads by what
+# was measured with every slot busy: 12 threads gave 43% of Windows' total and 22 gave 77%, so about
+# 3% for Windows itself and 3.34% a thread.
+#
+# Root in the distro comes through the Windows login (wsl.exe -u root); the change is written to the
+# slice's drop-in, so it also holds after a restart.
+set -eu
+login=${XDIS_WINDOWS_LOGIN:-Yoges@192.168.50.166}
+distro=${XDIS_WINDOWS_DISTRO:-archlinux}
+dropin=/etc/systemd/system/user-1000.slice.d/50-xdis.conf
+threads_total=32
+
+root() { # runs $1 as root in the distro
+    ssh -o BatchMode=yes -o LogLevel=ERROR "$login" "wsl.exe -d $distro -u root -- sh -c '$1'" </dev/null | tr -d '\r\000'
+}
+
+show() {
+    q=$(root "systemctl show user-1000.slice -p CPUQuotaPerSecUSec --value")
+    case $q in
+    infinity) echo "windows: no CPU limit (all $threads_total threads)" ;;
+    *s)
+        t=$(echo "$q" | tr -d s)
+        echo "windows: $t threads' worth of CPU (about $(awk -v t="$t" 'BEGIN { printf "%d", 3 + 3.34 * t }')% of Windows' total)"
+        ;;
+    *) echo "windows: CPUQuotaPerSecUSec=$q" ;;
+    esac
+}
+
+if [ $# -eq 0 ]; then
+    show
+    exit 0
+fi
+usage() {
+    echo "windows-cpu: not a percentage (1-100), a thread count (1t-${threads_total}t) or max: $1" >&2
+    exit 2
+}
+arg=$1
+if [ "$arg" = auto ]; then
+    hour=$(date +%-H)
+    if [ "$hour" -lt "${XDIS_WINDOWS_DAY_FROM:-9}" ]; then
+        arg=${XDIS_WINDOWS_NIGHT:-max}
+    else
+        arg=${XDIS_WINDOWS_DAY:-80}
+    fi
+    echo "windows-cpu: $(date +%H:%M), so $arg"
+fi
+set -- "$arg"
+case $1 in
+max) t=$threads_total ;;
+*[!0-9]*t | t) usage "$1" ;;
+*t) t=${1%t} ;;
+*%) case ${1%\%} in '' | *[!0-9]*) usage "$1" ;; *) pct=${1%\%} ;; esac ;;
+'' | *[!0-9]*) usage "$1" ;;
+*) pct=$1 ;;
+esac
+if [ -n "${pct-}" ]; then
+    [ "$pct" -ge 1 ] && [ "$pct" -le 100 ] || usage "$1"
+    t=$(awk -v p="$pct" 'BEGIN { t = int((p - 3) / 3.34 + 0.5); if (t < 1) t = 1; print t }')
+    [ "$pct" -eq 100 ] && t=$threads_total
+fi
+[ "$t" -ge 1 ] || usage "$1"
+if [ "$t" -ge "$threads_total" ]; then quota=; else quota=$((t * 100))%; fi
+root "sed -i s/^CPUQuota=.*/CPUQuota=$quota/ $dropin && systemctl daemon-reload"
+show

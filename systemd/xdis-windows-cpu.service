@@ -1,0 +1,11 @@
+# Sets the windows worker's CPU share for the time of day (scripts/windows-cpu auto). Retries every
+# minute until Windows answers; `auto` decides by the time it runs, so a late retry is still right.
+[Unit]
+Description=xdis: the windows worker's CPU share for the time of day
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=%h/Projects/xdo/scripts/windows-cpu auto
+Restart=on-failure
+RestartSec=60

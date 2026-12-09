@@ -1,0 +1,12 @@
+# 00:00 and 09:00 local: all of the Windows machine overnight, 80% by day (scripts/windows-cpu).
+#   install -m644 systemd/xdis-windows-cpu.* ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now xdis-windows-cpu.timer
+[Unit]
+Description=xdis: the windows worker's CPU share at 00:00 and 09:00
+
+[Timer]
+OnCalendar=*-*-* 00,09:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
