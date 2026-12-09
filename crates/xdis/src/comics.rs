@@ -71,6 +71,11 @@ const REMOTE_DEPTH: usize = 3;
 /// of all slots: planning reads whole archives from the library's disks, which can take tens of
 /// seconds.
 const READY_AHEAD: usize = 2;
+/// Archives planned (read from the library and extracted), and separately packed (read from
+/// staging and written to the library), at once. Each is a stream of large reads or writes; more of
+/// them at once on spinning disks (or during a scrub) only adds seeks, and starves the pushes.
+const PLANS_MAX: usize = 3;
+const PACKS_MAX: usize = 3;
 /// Most tasks in one push or pull (E4.3).
 const BATCH_MAX: usize = 32;
 /// Pushes, and separately pulls, in flight at once per ssh worker (E4.3).
@@ -101,6 +106,9 @@ pub struct Options {
     pub xs_rs: PathBuf,
     /// Where ssh configs, xs-rs file lists and the copies deployed to workers are kept.
     pub state_dir: PathBuf,
+    /// Where a run's extracted pages and encoded chunks go (`<staging>/<run>/units`); `None` for
+    /// beside the inputs.
+    pub staging: Option<PathBuf>,
     /// Fingerprint IDs to accept without asking (E8.4).
     pub accept_mismatch: Vec<String>,
     /// Workers to exclude, rather than ask about, when their fingerprint differs (E8.4).
@@ -403,13 +411,29 @@ fn stat_all(paths: &[PathBuf], threads: usize) -> anyhow::Result<Vec<fs::Metadat
 
 struct Layout {
     run_id: String,
+    /// Beside the inputs: the error log.
     run_dir: PathBuf,
+    /// The units' pages and chunks: under `run_dir`, or under the configured staging.
+    units: PathBuf,
 }
 
 impl Layout {
+    fn new(opts: &Options, run_id: &str) -> Self {
+        let run_dir = guard::work_dir(opts.root()).join("runs").join(run_id);
+        let units = match &opts.staging {
+            Some(staging) => staging.join(run_id).join("units"),
+            None => run_dir.join("units"),
+        };
+        Layout {
+            run_id: run_id.to_string(),
+            run_dir,
+            units,
+        }
+    }
+
     /// The root that task directories are relative to, for transports.
     fn units_root(&self) -> PathBuf {
-        self.run_dir.join("units")
+        self.units.clone()
     }
     fn task_dirs(&self, task_id: i64, unit: i64, idx: u32) -> TaskDirs {
         let unit = PathBuf::from(unit.to_string());
@@ -420,7 +444,7 @@ impl Layout {
         }
     }
     fn unit_dir(&self, unit: i64) -> PathBuf {
-        self.run_dir.join("units").join(unit.to_string())
+        self.units.join(unit.to_string())
     }
     fn tasks_dir(&self, unit: i64) -> PathBuf {
         self.unit_dir(unit).join("tasks")
@@ -730,6 +754,39 @@ struct Connected {
     installed: Option<String>,
 }
 
+/// At most `n` holders at once: a thread waits in [`Gate::run`] for its turn.
+#[derive(Clone)]
+struct Gate(Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>, usize);
+
+impl Gate {
+    fn new(n: usize) -> Self {
+        Gate(
+            Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
+            n.max(1),
+        )
+    }
+
+    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Held<'a>(&'a Gate);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                let (count, freed) = &*(self.0).0;
+                *count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+                freed.notify_one();
+            }
+        }
+        let (count, freed) = &*self.0;
+        let mut held = count.lock().unwrap_or_else(|e| e.into_inner());
+        while *held >= self.1 {
+            held = freed.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held += 1;
+        drop(held);
+        let _held = Held(self);
+        f()
+    }
+}
+
 /// Runs `f` on a new thread and sends its result as an event, turning a panic into an error.
 fn spawn_unit_work<T: Send + 'static>(
     events: &Sender<Event>,
@@ -979,6 +1036,9 @@ struct Driver<'a, W: Write> {
     /// elapsed time and the estimate of what is left.
     started: Instant,
     settles: Meter,
+    /// Turns for planning and packing threads.
+    plans: Gate,
+    packs: Gate,
 }
 
 /// Runs (or resumes) `run` to the end. The caller holds the run lock, and installed `signals`
@@ -1038,10 +1098,7 @@ pub fn run(
     ledger.add_units(&run.id, &new_units)?;
     ledger.requeue_leased(&run.id, "xdis restarted")?;
 
-    let layout = Layout {
-        run_id: run.id.clone(),
-        run_dir: guard::work_dir(opts.root()).join("runs").join(&run.id),
-    };
+    let layout = Layout::new(opts, &run.id);
     let (events_tx, events) = mpsc::channel();
     ledger.end_open_sessions(&run.id, "coordinator restarted")?;
     let workers = make_workers(opts, &layout)?;
@@ -1095,6 +1152,8 @@ pub fn run(
         pages_done: 0,
         started: Instant::now(),
         settles: Meter::new(Duration::from_secs(600)),
+        plans: Gate::new(PLANS_MAX),
+        packs: Gate::new(PACKS_MAX),
     };
     driver.reconcile(&discovered.candidates)?;
     driver.known_failures(&discovered.candidates)?;
@@ -1126,6 +1185,9 @@ pub fn run(
     if !any_failed && !interrupted {
         driver.ledger.set_run_state(&run.id, RunState::Completed)?;
         let _ = remove_dir(&driver.layout.run_dir);
+        if let Some(staging) = &driver.opts.staging {
+            let _ = remove_dir(&staging.join(&run.id));
+        }
     }
     Ok(summary)
 }
@@ -1816,9 +1878,10 @@ impl<W: Write> Driver<'_, W> {
                 chunk_pages: self.opts.chunk_pages,
             };
             let unit = record.id;
+            let gate = self.plans.clone();
             spawn_unit_work(
                 &self.events_tx,
-                move || plan_unit(&job),
+                move || gate.run(|| plan_unit(&job)),
                 move |result| Event::Planned { unit, result },
             );
             self.open
@@ -2770,9 +2833,10 @@ impl<W: Write> Driver<'_, W> {
             smaller_only: self.opts.smaller_only,
             permissions_from: unit.dst.is_none().then(|| unit.record.path.clone()),
         };
+        let gate = self.packs.clone();
         spawn_unit_work(
             &self.events_tx,
-            move || pack_unit(&job),
+            move || gate.run(|| pack_unit(&job)),
             move |result| Event::Packed { unit: id, result },
         );
         Ok(())
@@ -3205,6 +3269,35 @@ pub fn summary_text(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gate_lets_in_at_most_its_number() {
+        let gate = Gate::new(2);
+        let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (gate, inside, most) = (gate.clone(), inside.clone(), most.clone());
+                thread::spawn(move || {
+                    gate.run(|| {
+                        let now = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(20));
+                        inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    });
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // A panic inside gives its turn back.
+        let g = gate.clone();
+        assert!(thread::spawn(move || g.run(|| panic!("boom"))).join().is_err());
+        gate.run(|| ());
+        gate.run(|| ());
+    }
 
     #[test]
     fn the_parallel_scan_finds_what_a_plain_walk_does() {

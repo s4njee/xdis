@@ -380,6 +380,11 @@ fn comics_avif(
         workers: worker_specs(config, &args.workers, args.jobs)?,
         xs_rs: config.coordinator.xs_rs_path.resolve_local(),
         state_dir: db.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        staging: config
+            .coordinator
+            .staging
+            .as_ref()
+            .map(crate::config::HostPath::resolve_local),
         accept_mismatch: args.accept_mismatch.clone(),
         exclude_workers: args.exclude_worker.clone(),
         ignore_czbtoavif: args.ignore_czbtoavif,
@@ -714,6 +719,13 @@ fn clean(config: &Config, db: &Path, id: &str, yes: bool, abandon: bool) -> anyh
         );
     }
     let staging = guard::work_dir(&root).join("runs").join(id);
+    // Units staged on the configured disk, not beside the inputs.
+    let elsewhere = config
+        .coordinator
+        .staging
+        .as_ref()
+        .map(|s| s.resolve_local().join(id))
+        .filter(|d| d.exists());
     let remote: Vec<_> = config
         .workers
         .iter()
@@ -729,6 +741,9 @@ fn clean(config: &Config, db: &Path, id: &str, yes: bool, abandon: bool) -> anyh
     } else {
         format!("staging {} (already gone)", staging.display())
     }];
+    if let Some(dir) = &elsewhere {
+        what.push(format!("staging {}", dir.display()));
+    }
     for (name, host, scratch) in &remote {
         what.push(format!("scratch {scratch}/{id} on {name} ({host})"));
     }
@@ -755,6 +770,10 @@ fn clean(config: &Config, db: &Path, id: &str, yes: bool, abandon: bool) -> anyh
     if run.state == RunState::Active {
         ledger.set_run_state(id, RunState::Abandoned)?;
         eprintln!("Abandoned run {id}.");
+    }
+    if let Some(dir) = &elsewhere {
+        std::fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()))?;
+        eprintln!("Removed {}.", dir.display());
     }
     if staging.exists() {
         std::fs::remove_dir_all(&staging).with_context(|| format!("remove {}", staging.display()))?;

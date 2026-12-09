@@ -37,6 +37,9 @@ pub struct Coordinator {
     pub fd_path: Option<HostPath>,
     /// Physical cores xdis may use on this host, everything it starts included; `None` for all.
     pub cores: Option<u32>,
+    /// Where runs keep their extracted pages and encoded chunks; `None` beside the inputs (in
+    /// `.xdis/runs/<run>/units`). A fast local disk keeps that I/O off the library's disks.
+    pub staging: Option<HostPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +135,7 @@ struct RawCoordinator {
     xs_rs_path: Option<String>,
     fd_path: Option<String>,
     cores: Option<i64>,
+    staging: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,6 +175,7 @@ impl Config {
                 xs_rs_path: HostPath(DEFAULT_XS_RS.into()),
                 fd_path: None,
                 cores: None,
+                staging: None,
             },
             workers: vec![Worker {
                 name: "local".into(),
@@ -211,6 +216,7 @@ impl Config {
             xs_rs_path: None,
             fd_path: None,
             cores: None,
+            staging: None,
         });
         let cores = match raw_coord.cores {
             None => None,
@@ -229,6 +235,10 @@ impl Config {
             .fd_path
             .as_deref()
             .and_then(|p| HostPath::parse("coordinator.fd_path", p, &mut errors));
+        let staging = raw_coord
+            .staging
+            .as_deref()
+            .and_then(|p| HostPath::parse("coordinator.staging", p, &mut errors));
 
         // No [[worker]] at all means the built-in local worker; an explicit empty list is a mistake.
         let workers_given = raw.worker.is_some();
@@ -344,6 +354,7 @@ impl Config {
                 xs_rs_path: xs_rs_path.expect("no errors"),
                 fd_path,
                 cores,
+                staging,
             },
             workers,
         })
@@ -514,5 +525,15 @@ mod tests {
             panic!("cores = 0 accepted");
         };
         assert!(problems[0].starts_with("coordinator.cores:"), "{problems:?}");
+    }
+
+    #[test]
+    fn staging_may_be_elsewhere() {
+        let c = Config::parse("[coordinator]\nstaging = \"/mnt/nvme/xdis\"\n", "t").unwrap();
+        assert_eq!(
+            c.coordinator.staging.map(|s| s.resolve_local()),
+            Some(PathBuf::from("/mnt/nvme/xdis"))
+        );
+        assert_eq!(Config::parse("", "t").unwrap().coordinator.staging, None);
     }
 }

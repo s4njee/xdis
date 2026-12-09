@@ -10,6 +10,10 @@ fd_path = "/usr/bin/fd"
 # verification and xs-rs all stay on them (their SMT threads included, one L3 cache group at a
 # time, starting from the last). `--cores` overrides it. Omit for all of them.
 # cores = 8
+# Where runs keep extracted pages and encoded chunks while they work. Omit to keep them beside the
+# inputs (`.xdis/runs/<run>/units`). A fast local disk takes that traffic off the library's disks:
+# each archive is then read from the library once, and its result written once.
+# staging = "/mnt/nvme/xdis"
 
 [[worker]]
 name = "local"

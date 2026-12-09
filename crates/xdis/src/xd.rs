@@ -470,6 +470,11 @@ fn run(xa: XdArgs) -> anyhow::Result<u8> {
         workers,
         xs_rs: config.coordinator.xs_rs_path.resolve_local(),
         state_dir: db.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        staging: config
+            .coordinator
+            .staging
+            .as_ref()
+            .map(crate::config::HostPath::resolve_local),
         accept_mismatch: Vec::new(),
         exclude_workers: Vec::new(),
         ignore_czbtoavif: true,

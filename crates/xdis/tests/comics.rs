@@ -220,6 +220,51 @@ fn leftovers(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn staging_on_another_disk_keeps_the_pages_out_of_the_library() {
+    let env = Env::new();
+    let staging = env.path().join("fast disk");
+    std::fs::write(
+        env.path().join("xdis.toml"),
+        format!(
+            "[coordinator]\nstaging = \"{}\"\n\n[[worker]]\nname = \"local\"\nkind = \"local\"\nslots = 3\n",
+            staging.display()
+        ),
+    )
+    .unwrap();
+    for i in 0..3 {
+        book(&env.lib().join(format!("Book {i}.cbz")), 5);
+    }
+    let log = env.path().join("encodes.log");
+    let out = env.xdis(
+        &[
+            "run",
+            "comics-avif",
+            "library",
+            "--in-place",
+            "--chunk-pages",
+            "2",
+        ],
+        &[("XDIS_FAKE_LOG", log.to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_all_converted(&env, 3, 5);
+    // Every page was encoded from the staging disk.
+    let inputs = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(inputs.lines().count(), 3 * 6, "{inputs}");
+    assert!(
+        inputs.lines().all(|l| l.starts_with(staging.to_str().unwrap())),
+        "{inputs}"
+    );
+    // A finished run leaves nothing there.
+    let left: Vec<_> = std::fs::read_dir(&staging)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
 fn in_place_converts_every_page_and_keeps_the_rest() {
     let env = Env::new();
     book(&env.lib().join("a/Book One.cbz"), 5);
