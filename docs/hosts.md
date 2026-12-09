@@ -93,23 +93,28 @@ What was already there:
   `ssh Yoges@192.168.50.166` lands in Ubuntu as `sanjee`.
 - Sleep and hibernation off, and Windows Update's active hours 09:00-02:00.
 
-**At most half of it.** Everything xdis runs there is in the `archlinux` distro's `user-1000.slice`, limited
-by `/etc/systemd/system/user-1000.slice.d/50-xdis.conf`: `CPUQuota=1200%`, `MemoryHigh=10G`,
-`MemoryMax=12G`. The worker has 12 slots.
-- 12 threads, not 16, because Windows spends extra CPU outside the VM: running it, and relaying and
-  encrypting its traffic a second time in its OpenSSH server. With every slot encoding, Windows' total CPU
-  (`\Processor(_Total)\% Processor Time`, 2 s samples, including about 6% of its own use) was:
+**About 80% of it** (the user's choice, raised from half on 2026-12-08). Everything xdis runs there is in
+the `archlinux` distro's `user-1000.slice`, limited by `/etc/systemd/system/user-1000.slice.d/50-xdis.conf`:
+`CPUQuota=2200%`, `MemoryHigh=10G`, `MemoryMax=12G`. The worker has 22 slots.
+- Windows spends extra CPU outside the VM, running it and relaying and encrypting its traffic a second
+  time in its OpenSSH server. So each encoder costs about 3.4% of the machine, where one thread is 3.1%.
+  With every slot encoding, Windows' total CPU (`\Processor(_Total)\% Processor Time`, 2 s samples,
+  including about 6% of its own use) was:
 
   | slots and quota | average | peak |
   |---|---|---|
   | 15 encoding, 16 threads | 42.5% | 58% |
   | 14, 14 threads | 49.8% | 52% |
-  | 12, 12 threads | 43.2% | 44.8% |
+  | 12, 12 threads (the half setting) | 43.2% | 44.8% |
+  | 22, 22 threads (the setting kept) | 76.6% | 79% |
 
-- Inside the slice, `nproc` honours the quota and prints 12.
+  To change it, edit the drop-in, run `systemctl daemon-reload` in the distro, and set the worker's
+  `slots` to match.
+
+- Inside the slice, `nproc` honours the quota and prints the quota in threads.
 - `.wslconfig` is not used for this: changing it needs `wsl --shutdown`, which would end the Ubuntu
   session, and it would limit Ubuntu too.
-- The VM's 15 GiB are shared with Ubuntu. The slice peaked at 2.1 GiB.
+- The VM's 15 GiB are shared with Ubuntu. The slice peaked at 3.6 GiB with 22 encoding.
 
 How the coordinator reaches it: there is no port forward, firewall rule or keep-alive task on Windows.
 - Arch's sshd runs as a normal service on port **2223** inside WSL, keys only.
@@ -158,7 +163,7 @@ takes about 7 s one way.
 
 Inside a VM there are no `hwmon` sensors or thermal zones, so the view shows no temperature for it. The
 clock reads a constant 4.49 GHz, and the per-CPU meters show all 32 vCPUs, although the slice uses at
-most 12 threads' worth in total.
+most 22 threads' worth in total.
 
 Checks:
 

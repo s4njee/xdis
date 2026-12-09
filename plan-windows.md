@@ -279,8 +279,7 @@ apollo showed that a "same version" libavif from another build can change some p
   name = "windows"
   kind = "ssh"
   host = "windows"            # the ~/.ssh/config alias (ProxyCommand: scripts/wsl-proxy.sh)
-  # (not in the live config yet: W7)
-  slots = 12                  # half the machine, overhead counted: W6.2
+  slots = 22                  # about 80% of the machine, overhead counted: W6.2
   scratch = "~/.cache/xdis"
   xs_rs_path = "~/.local/bin/xs-rs"
   ```
@@ -334,6 +333,9 @@ apollo showed that a "same version" libavif from another build can change some p
     - 14 at 14 threads: average 49.8%, peak 52%.
     - 12 at 12 threads: average 43.2%, **peak 44.8%**. This is the setting kept.
   - `nproc` inside the slice honours the quota and prints 12. The config sets 12 slots explicitly.
+  - **Raised to about 80% on 2026-12-08** (the user: "have this use about 80% cpu for the windows
+    machine"): `CPUQuota=2200%` and 22 slots. With all 22 encoding, Windows' total was 75-79% (average
+    76.6%), and the slice's memory peaked at 3.6 GiB.
 - **W6.3: The network is not the limit.** As the operator, I want proof that the link keeps `windows` fed.
   *AC:*
   - Over the link recorded in W0.1, `windows`'s push and pull rates during a run stay below half the link's
@@ -366,10 +368,19 @@ apollo showed that a "same version" libavif from another build can change some p
   - plan.md's step notes record what W2, W6 and W7 measured.
   - The README's machine list includes it.
 
-  *Status:* W7.1 and W7.2 are not done. `windows` is not in the live config
-  (`~/.config/xdo/xdo.toml`), and the Dekai run doesn't use it. Adding it means restarting that run, which
-  is the user's call: `--accept-mismatch f0e070c5f0066365` with this build, or a new ID from `xdis doctor`
-  after a rebuild. `docs/hosts.md` and `docs/xdis.example.toml` are done. The README is not.
+  *As built (2026-12-08, the user: "Add it to the run"):*
+  - `windows` is in the live config (`~/.config/xdo/xdo.toml`; a backup is beside it), with 22 slots.
+  - The Dekai run was drained (one Ctrl-C, 28 s) and resumed on the same build (573237a), with
+    `--accept-mismatch f0e070c5f0066365` added beside the other two IDs. It reported "202 files failed
+    before and are left alone", and `windows` connected with 22 slots.
+  - W7.1, sampled every 3 s for 2 minutes:
+    - This box averaged 24.5 encoders (at least 20) and apollo 22.4 (at least 18).
+    - `windows` was full (19-22) apart from one 30 s gap, down to 0-11. Several samples are missing
+      where the sampler's 5 s ssh timeout ran out.
+    - The live view showed `windows` at 22/22 and 893 pages a minute, with 6.6 MiB/s pushed and 3.5 MiB/s
+      pulled over the Wi-Fi.
+    - Whether the gaps come from the Wi-Fi or from planning is still to be seen over a longer stretch.
+  - The README is not updated yet.
 
 ## 3. Order and what blocks what
 

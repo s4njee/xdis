@@ -9,9 +9,10 @@
 set -euxo pipefail
 src=${XDIS_SETUP_SRC:-$(dirname "$(readlink -f "$0")")}
 user=${XDIS_SETUP_USER:-sanjee}
-# Half the machine at most, counting what Windows spends running the VM and relaying its traffic:
-# 12 of 32 threads kept Windows' total CPU at 42-45% with every slot encoding (docs/hosts.md).
-quota=${XDIS_SETUP_CPU_QUOTA:-1200%}
+# About 80% of the machine, as the user asked on 2026-12-08, counting what Windows spends running the
+# VM and relaying its traffic: 22 of 32 threads kept Windows' total CPU at 75-79% with every slot
+# encoding. 1200% kept it under half (42-45%). See docs/hosts.md.
+quota=${XDIS_SETUP_CPU_QUOTA:-2200%}
 
 # W2.1: the Arch Linux Archive snapshot apollo uses, for every package.
 echo 'Server = https://archive.archlinux.org/repos/2026/10/22/$repo/os/$arch' > /etc/pacman.d/mirrorlist

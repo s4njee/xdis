@@ -1016,8 +1016,13 @@ Step 10 notes (2026-12-08, the full Dekai run):
 
   ```
   target/release/xdis run comics-avif --in-place '/mnt/raid6/comics/Dekai Manga Archive [Fall 2020]' \
-      --open-units 32 --accept-mismatch 774dacf2568d10f8 --accept-mismatch 0c582d8971e350ff
+      --open-units 32 --accept-mismatch fb3f33b4999ea63f --accept-mismatch baf57373f68adc4c \
+      --accept-mismatch f0e070c5f0066365
   ```
+
+  - Since 2026-12-08 21:00 (local), with a third worker, `windows`: the 7950X downstairs, through WSL2,
+    at 22 slots and about 80% of that machine (`docs/hosts.md`, `plan-windows.md`). The three IDs are
+    for build 573237a: local, apollo and windows.
 
   - `xdis doctor` shows apollo's fingerprint differing only in version strings (dav1d, aom and
     ImageMagick patch levels). All four calibration images are identical.
